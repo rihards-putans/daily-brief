@@ -90,33 +90,31 @@ def _entry_published_datetime(entry: Any) -> Optional[datetime]:
     return None
 
 
-def _filter_recent_entries(entries: List[Any], source_name: str) -> List[Any]:
+def _filter_recent_entries(entries: List[Any], source_name: str, recency_hours: int = 24) -> List[Any]:
     now_utc = datetime.now(timezone.utc)
-    cutoff_24h = now_utc - timedelta(hours=24)
-    cutoff_48h = now_utc - timedelta(hours=48)
+    cutoff = now_utc - timedelta(hours=recency_hours)
+    cutoff_fallback = now_utc - timedelta(hours=recency_hours * 2)
 
-    within_24h: List[Any] = []
-    within_48h: List[Any] = []
+    within_window: List[Any] = []
+    within_fallback: List[Any] = []
 
     for entry in entries:
         published_at = _entry_published_datetime(entry)
         if not published_at:
             continue
-        if published_at >= cutoff_48h:
-            within_48h.append(entry)
-            if published_at >= cutoff_24h:
-                within_24h.append(entry)
+        if published_at >= cutoff_fallback:
+            within_fallback.append(entry)
+            if published_at >= cutoff:
+                within_window.append(entry)
 
-    if len(within_24h) >= 3:
-        return within_24h
+    if len(within_window) >= 3:
+        return within_window
 
     LOGGER.info(
-        "%s: only %d stories in 24h window; falling back to 48h (%d stories).",
-        source_name,
-        len(within_24h),
-        len(within_48h),
+        "%s: only %d stories in %dh window; falling back to %dh (%d stories).",
+        source_name, len(within_window), recency_hours, recency_hours * 2, len(within_fallback),
     )
-    return within_48h
+    return within_fallback
 
 
 def _stories_from_feed(
@@ -125,6 +123,7 @@ def _stories_from_feed(
     max_stories: int,
     kept_titles: List[str],
     timeout_seconds: int,
+    recency_hours: int = 24,
 ) -> List[Dict[str, str]]:
     """Fetch an RSS/Atom feed and return deduplicated stories."""
     try:
@@ -135,7 +134,7 @@ def _stories_from_feed(
         return []
 
     parsed = feedparser.parse(response.content)
-    entries = _filter_recent_entries(list(parsed.entries), source_label)
+    entries = _filter_recent_entries(list(parsed.entries), source_label, recency_hours)
 
     stories: List[Dict[str, str]] = []
     for entry in entries[:max_stories]:
@@ -224,6 +223,7 @@ def aggregate_stories(
     stories_per_source: int = 5,
     sources: Optional[List[str]] = None,
     topics: Optional[List[str]] = None,
+    recency_hours: int = 24,
     timeout_seconds: int = 15,
 ) -> List[Dict[str, str]]:
     """
@@ -258,7 +258,7 @@ def aggregate_stories(
             continue
 
         source_stories = _stories_from_feed(
-            feed_url, source_name, source_limit, kept_titles, timeout_seconds
+            feed_url, source_name, source_limit, kept_titles, timeout_seconds, recency_hours
         )
         stories.extend(source_stories)
 

@@ -31,6 +31,10 @@ def _ensure_user_columns(conn: sqlite3.Connection) -> None:
     if "last_brief_date" not in columns:
         conn.execute("ALTER TABLE users ADD COLUMN last_brief_date TEXT")
 
+    if "recency_hours" not in columns:
+        conn.execute("ALTER TABLE users ADD COLUMN recency_hours INTEGER DEFAULT 24")
+        conn.execute("UPDATE users SET recency_hours = 24 WHERE recency_hours IS NULL")
+
     conn.execute(
         """
         UPDATE users
@@ -55,7 +59,8 @@ def init_db() -> None:
                 email TEXT,
                 created_at TEXT,
                 daily_brief_count INTEGER DEFAULT 0,
-                last_brief_date TEXT
+                last_brief_date TEXT,
+                recency_hours INTEGER DEFAULT 24
             )
             """
         )
@@ -71,6 +76,7 @@ def create_user(
     duration_minutes: int = 10,
     delivery_time: Optional[str] = None,
     email: Optional[str] = None,
+    recency_hours: int = 24,
 ) -> None:
     init_db()
     created_at = datetime.now(timezone.utc).isoformat()
@@ -79,8 +85,8 @@ def create_user(
             """
             INSERT INTO users (
                 user_id, username, topics, sources, duration_minutes, delivery_time, email, created_at,
-                daily_brief_count, last_brief_date
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                daily_brief_count, last_brief_date, recency_hours
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 str(user_id),
@@ -93,6 +99,7 @@ def create_user(
                 created_at,
                 0,
                 None,
+                int(recency_hours),
             ),
         )
         conn.commit()
@@ -119,6 +126,7 @@ def update_user(user_id: str, **fields: Any) -> bool:
         "email",
         "daily_brief_count",
         "last_brief_date",
+        "recency_hours",
     }
     updates: Dict[str, Any] = {}
 
@@ -127,7 +135,7 @@ def update_user(user_id: str, **fields: Any) -> bool:
             continue
         if key in {"topics", "sources"}:
             updates[key] = _normalize_csv(value)
-        elif key == "duration_minutes" and value is not None:
+        elif key in {"duration_minutes", "recency_hours"} and value is not None:
             updates[key] = int(value)
         else:
             updates[key] = value

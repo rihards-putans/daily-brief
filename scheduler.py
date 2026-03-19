@@ -2,7 +2,7 @@ import asyncio
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -38,6 +38,26 @@ def _parse_topics_from_db(value: Optional[str]) -> Optional[List[str]]:
     return [t.strip() for t in value.split(",") if t.strip()]
 
 
+def _parse_recency_from_db(value: Optional[Any]) -> int:
+    try:
+        return int(value or 24)
+    except (TypeError, ValueError):
+        return 24
+
+
+def _compute_greeting(delivery_time_str: Optional[str]) -> str:
+    try:
+        hour = int((delivery_time_str or "").split(":")[0])
+    except (ValueError, IndexError, AttributeError):
+        hour = datetime.now(RIGA_TZ).hour
+    if 5 <= hour < 12:
+        return "Good morning"
+    elif 12 <= hour < 18:
+        return "Good afternoon"
+    else:
+        return "Good evening"
+
+
 def _normalize_hhmm(value: Optional[str]) -> Optional[str]:
     if not value:
         return None
@@ -58,16 +78,23 @@ async def _generate_brief_audio_for_user(user: Dict[str, object]) -> Tuple[str, 
     topics = _parse_topics_from_db(user.get("topics"))
     user_id = str(user.get("user_id") or "local")
 
+    recency_hours = _parse_recency_from_db(user.get("recency_hours"))
+    greeting = _compute_greeting(user.get("delivery_time"))
+
     stories = await asyncio.to_thread(
         aggregate_stories,
         stories_per_source=5,
         sources=selected_sources,
         topics=topics,
+        recency_hours=recency_hours,
     )
     if not stories:
         raise RuntimeError("No stories returned from aggregator.")
 
-    script = await asyncio.to_thread(generate_script, stories, duration)
+    script = await asyncio.to_thread(
+        generate_script, stories, duration,
+        greeting=greeting, topics=topics, recency_hours=recency_hours,
+    )
     audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id)
     return audio_path, duration
 

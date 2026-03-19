@@ -33,7 +33,7 @@ ALL_SOURCES = list(RSS_FEEDS.keys())
 VALID_DURATIONS = {5, 10, 15, 20, 30}
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
-TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU = range(6)
+TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU, RECENCY = range(7)
 
 WELCOME_PROMPT = (
     "Hey! I'm your personal news briefer. Let's get you set up. First — what topics "
@@ -75,15 +75,37 @@ SETTINGS_FIELD_BY_OPTION = {
     "2": ("sources", SOURCES),
     "3": ("duration_minutes", DURATION),
     "4": ("delivery_time", DELIVERY_TIME),
+    "5": ("recency_hours", RECENCY),
 }
 
 
 def _settings_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [["Topics", "Sources"], ["Duration", "Delivery time"]],
+        [["Topics", "Sources"], ["Duration", "Delivery time"], ["Freshness"]],
         one_time_keyboard=True,
         resize_keyboard=True,
     )
+
+
+def _recency_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [["Last hour", "Last 6 hours"], ["Last 12 hours", "Last 24 hours"]],
+        one_time_keyboard=True,
+        resize_keyboard=True,
+    )
+
+
+def _compute_greeting(delivery_time_str: Optional[str]) -> str:
+    try:
+        hour = int((delivery_time_str or "").split(":")[0])
+    except (ValueError, IndexError, AttributeError):
+        hour = datetime.now(RIGA_TZ).hour
+    if 5 <= hour < 12:
+        return "Good morning"
+    elif 12 <= hour < 18:
+        return "Good afternoon"
+    else:
+        return "Good evening"
 
 
 def _parse_sources_input(value: str) -> Optional[List[str]]:
@@ -123,6 +145,13 @@ def _parse_topics_from_db(value: Optional[str]) -> Optional[List[str]]:
     return [t.strip() for t in value.split(",") if t.strip()]
 
 
+def _parse_recency_from_db(value: Optional[Any]) -> int:
+    try:
+        return int(value or 24)
+    except (TypeError, ValueError):
+        return 24
+
+
 def _settings_prompt_for_field(field: str, user: Dict[str, object]) -> str:
     if field == "topics":
         current_topics = str(user.get("topics") or "").strip() or "all"
@@ -147,11 +176,18 @@ def _settings_prompt_for_field(field: str, user: Dict[str, object]) -> str:
             "(5, 10, 15, 20, or 30)"
         )
 
-    current_delivery_time = str(user.get("delivery_time") or "").strip() or "not set"
+    if field == "delivery_time":
+        current_delivery_time = str(user.get("delivery_time") or "").strip() or "not set"
+        return (
+            f"Current delivery time: {current_delivery_time}. "
+            "What time should I send your daily brief? (e.g. 08:00) — use 24h format, Riga timezone"
+        )
+
+    recency = _parse_recency_from_db(user.get("recency_hours"))
+    recency_label = "1 hour" if recency == 1 else f"{recency} hours"
     return (
-        f"Current delivery time: {current_delivery_time}. "
-        "What time should I send your daily brief? (e.g. 08:00) — use 24h format, "
-        "Riga timezone"
+        f"Current freshness: last {recency_label}.\n\n"
+        "How far back should the brief look for news? Choose below."
     )
 
 
@@ -225,13 +261,16 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     sources = ", ".join(_parse_sources_from_db(user.get("sources")))
     duration = int(user.get("duration_minutes") or 10)
     delivery = str(user.get("delivery_time") or "not set")
+    recency = _parse_recency_from_db(user.get("recency_hours"))
+    recency_label = "1 hour" if recency == 1 else f"{recency} hours"
 
     summary = (
         "Your current settings:\n\n"
         f"Topics: {topics}\n"
         f"Sources: {sources}\n"
         f"Duration: {duration} min\n"
-        f"Delivery time: {delivery} (Riga timezone)\n\n"
+        f"Delivery time: {delivery} (Riga timezone)\n"
+        f"Freshness: last {recency_label}\n\n"
         "What would you like to update?"
     )
     await update.message.reply_text(summary, reply_markup=_settings_keyboard())
@@ -245,6 +284,7 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "sources": ("2", SOURCES),
         "duration": ("3", DURATION),
         "delivery time": ("4", DELIVERY_TIME),
+        "freshness": ("5", RECENCY),
     }
     # Support both button text and legacy number input
     matched = choice_map.get(choice)
@@ -266,6 +306,7 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
         SOURCES: "sources",
         DURATION: "duration_minutes",
         DELIVERY_TIME: "delivery_time",
+        RECENCY: "recency_hours",
     }
     field = field_key_map[next_state]
 
@@ -280,9 +321,10 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return ConversationHandler.END
 
     context.user_data["settings_field"] = field
+    reply_markup = _recency_keyboard() if next_state == RECENCY else ReplyKeyboardRemove()
     await update.message.reply_text(
         _settings_prompt_for_field(field, user),
-        reply_markup=ReplyKeyboardRemove(),
+        reply_markup=reply_markup,
     )
     return next_state
 
@@ -404,6 +446,40 @@ async def delivery_time_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return EMAIL
 
 
+async def recency_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    settings_field = context.user_data.get("settings_field")
+    text = (update.message.text or "").strip().lower()
+    recency_map = {
+        "last hour": 1,
+        "1 hour": 1,
+        "1": 1,
+        "last 6 hours": 6,
+        "6 hours": 6,
+        "6": 6,
+        "last 12 hours": 12,
+        "12 hours": 12,
+        "12": 12,
+        "last 24 hours": 24,
+        "24 hours": 24,
+        "24": 24,
+    }
+    recency = recency_map.get(text)
+    if recency is None:
+        await update.message.reply_text(
+            "Please choose one of the options.",
+            reply_markup=_recency_keyboard(),
+        )
+        return RECENCY
+
+    label = "1 hour" if recency == 1 else f"{recency} hours"
+    if settings_field == "recency_hours":
+        return await _finish_single_setting_update(
+            update, context, "recency_hours", recency, f"last {label}", "Freshness"
+        )
+
+    return ConversationHandler.END
+
+
 async def email_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     email = (update.message.text or "").strip()
     if not EMAIL_REGEX.match(email):
@@ -478,6 +554,8 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     duration = int(user.get("duration_minutes") or 10)
     selected_sources = _parse_sources_from_db(user.get("sources"))
     topics = _parse_topics_from_db(user.get("topics"))
+    recency_hours = _parse_recency_from_db(user.get("recency_hours"))
+    greeting = _compute_greeting(user.get("delivery_time"))
 
     await update.message.reply_text("Generating your brief... this takes about 30 seconds ⏳")
 
@@ -487,6 +565,7 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             stories_per_source=5,
             sources=selected_sources,
             topics=topics,
+            recency_hours=recency_hours,
         )
         if not stories:
             raise RuntimeError("No stories returned from aggregator.")
@@ -495,6 +574,9 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             generate_script,
             stories,
             duration,
+            greeting=greeting,
+            topics=topics,
+            recency_hours=recency_hours,
         )
         audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id)
     except Exception:
@@ -575,6 +657,7 @@ def main() -> None:
                 MessageHandler(filters.TEXT & ~filters.COMMAND, delivery_time_step)
             ],
             EMAIL: [MessageHandler(filters.TEXT & ~filters.COMMAND, email_step)],
+            RECENCY: [MessageHandler(filters.TEXT & ~filters.COMMAND, recency_step)],
         },
         fallbacks=[CommandHandler("cancel", cancel_command)],
         allow_reentry=True,
