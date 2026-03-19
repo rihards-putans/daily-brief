@@ -12,6 +12,7 @@ from telegram.ext import Application
 
 from aggregator import RSS_FEEDS, aggregate_stories
 from database import list_users, reset_daily_brief_count
+from player import PUBLIC_PLAYER_BASE_URL
 from scriptwriter import generate_script
 from tts import generate_audio
 
@@ -48,6 +49,7 @@ def _format_weekday_date(dt: datetime) -> str:
 async def _generate_brief_audio_for_user(user: Dict[str, object]) -> Tuple[str, int]:
     duration = int(user.get("duration_minutes") or 10)
     selected_sources = _parse_sources_from_db(user.get("sources"))
+    user_id = str(user.get("user_id") or "local")
 
     stories = await asyncio.to_thread(
         aggregate_stories,
@@ -58,7 +60,7 @@ async def _generate_brief_audio_for_user(user: Dict[str, object]) -> Tuple[str, 
         raise RuntimeError("No stories returned from aggregator.")
 
     script = await asyncio.to_thread(generate_script, stories, duration)
-    audio_path = await asyncio.to_thread(generate_audio, script)
+    audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id)
     return audio_path, duration
 
 
@@ -78,6 +80,10 @@ async def _send_scheduled_brief(application: Application, user: Dict[str, object
             voice=audio_file,
             caption=caption,
         )
+    await application.bot.send_message(
+        chat_id=chat_id,
+        text=f"🎧 Listen with full controls: {PUBLIC_PLAYER_BASE_URL}/u/{user_id}",
+    )
 
 
 async def _dispatch_due_briefs(application: Application) -> None:

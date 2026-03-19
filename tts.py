@@ -5,11 +5,13 @@ import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import requests
 
 ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+PRODUCTION_AUDIO_DIR = Path("/data/audio")
+LOCAL_AUDIO_DIR = Path("~/ClaudeWorkspace/audio-briefing/output").expanduser()
 
 
 def _ensure_ffmpeg() -> str:
@@ -121,9 +123,24 @@ def _chunk_script(script: str, max_chars: int = 4500) -> List[str]:
     return chunks
 
 
+def _resolve_output_directory(output_dir: Optional[str]) -> Path:
+    if output_dir:
+        return Path(output_dir).expanduser()
+    if PRODUCTION_AUDIO_DIR.is_dir():
+        return PRODUCTION_AUDIO_DIR
+    return LOCAL_AUDIO_DIR
+
+
+def _safe_user_id(user_id: Optional[str]) -> str:
+    value = (user_id or "local").strip()
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", value)
+    return cleaned or "local"
+
+
 def generate_audio(
     script: str,
-    output_dir: str = "~/ClaudeWorkspace/audio-briefing/output",
+    output_dir: Optional[str] = None,
+    user_id: str = "local",
 ) -> str:
     if not script or not script.strip():
         raise ValueError("Script is empty.")
@@ -143,9 +160,10 @@ def generate_audio(
         "xi-api-key": api_key,
     }
 
-    output_path = Path(output_dir).expanduser()
+    output_path = _resolve_output_directory(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
-    filename = f"briefing_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp3"
+    safe_user_id = _safe_user_id(user_id)
+    filename = f"briefing_{safe_user_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp3"
     file_path = output_path / filename
 
     ffmpeg_path = _ensure_ffmpeg()

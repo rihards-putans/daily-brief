@@ -21,6 +21,7 @@ from telegram.ext import (
 
 from aggregator import RSS_FEEDS, aggregate_stories
 from database import create_user, get_user, update_user
+from player import PUBLIC_PLAYER_BASE_URL, start_player_server
 from scheduler import start_scheduler
 from scriptwriter import generate_script
 from tts import generate_audio
@@ -110,6 +111,10 @@ def _daily_count_for_today(user: Dict[str, object], today: str) -> int:
     if last_brief_date != today:
         return 0
     return count
+
+
+def _player_url(user_id: str) -> str:
+    return f"{PUBLIC_PLAYER_BASE_URL}/u/{user_id}"
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -274,7 +279,7 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             stories,
             duration,
         )
-        audio_path = await asyncio.to_thread(generate_audio, script)
+        audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id)
     except Exception:
         LOGGER.exception("Brief generation failed for user %s", user_id)
         await update.message.reply_text(
@@ -292,6 +297,10 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 voice=audio_file,
                 caption=caption,
             )
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=f"🎧 Listen with full controls: {_player_url(user_id)}",
+        )
     except Exception:
         LOGGER.exception("Failed sending audio for user %s", user_id)
         await update.message.reply_text(
@@ -322,6 +331,8 @@ def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         raise EnvironmentError("TELEGRAM_BOT_TOKEN not found in environment.")
+
+    start_player_server()
 
     conversation = ConversationHandler(
         entry_points=[
