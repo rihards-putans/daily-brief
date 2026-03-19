@@ -73,7 +73,8 @@ EMAIL_PROMPT = (
 )
 HELP_TEXT = (
     "Commands:\n"
-    "/brief — get your brief now (2x per day)\n"
+    "/brief — get your brief now (5x per day)\n"
+    "/test — 1-minute brief to test your setup (no limit)\n"
     "/settings — update your preferences\n"
     "/start — redo onboarding"
 )
@@ -592,27 +593,15 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.message.reply_text(HELP_TEXT)
 
 
-async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    telegram_user = update.effective_user
-    user_id = str(telegram_user.id)
-    user = get_user(user_id)
-
-    if not user:
-        await update.message.reply_text("Please run /start first so I can set up your briefing.")
-        return
-
-    today = _today_iso()
-    count_today = _daily_count_for_today(user, today)
-    delivery_time = user.get("delivery_time") or "your scheduled time"
-
-    if count_today >= 5:
-        await update.message.reply_text(
-            "You've already used your 5 on-demand briefs today. "
-            f"Your next one arrives tomorrow at {delivery_time}."
-        )
-        return
-
-    duration = int(user.get("duration_minutes") or 10)
+async def _run_brief(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user: Dict,
+    duration: int,
+    count_today: Optional[int] = None,
+) -> None:
+    """Shared brief generation logic. Pass count_today to increment it after delivery."""
+    user_id = str(update.effective_user.id)
     selected_sources = _parse_sources_from_db(user.get("sources"))
     topics = _parse_topics_from_db(user.get("topics"))
     recency_hours = _parse_recency_from_db(user.get("recency_hours"))
@@ -679,11 +668,47 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    update_user(
-        user_id,
-        daily_brief_count=count_today + 1,
-        last_brief_date=today,
-    )
+    if count_today is not None:
+        update_user(
+            user_id,
+            daily_brief_count=count_today + 1,
+            last_brief_date=_today_iso(),
+        )
+
+
+async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = str(update.effective_user.id)
+    user = get_user(user_id)
+
+    if not user:
+        await update.message.reply_text("Please run /start first so I can set up your briefing.")
+        return
+
+    today = _today_iso()
+    count_today = _daily_count_for_today(user, today)
+    delivery_time = user.get("delivery_time") or "your scheduled time"
+
+    if count_today >= 5:
+        await update.message.reply_text(
+            "You've already used your 5 on-demand briefs today. "
+            f"Your next one arrives tomorrow at {delivery_time}."
+        )
+        return
+
+    duration = int(user.get("duration_minutes") or 10)
+    await _run_brief(update, context, user, duration, count_today=count_today)
+
+
+async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """1-minute brief for testing — same pipeline, no daily count, no limit."""
+    user_id = str(update.effective_user.id)
+    user = get_user(user_id)
+
+    if not user:
+        await update.message.reply_text("Please run /start first so I can set up your briefing.")
+        return
+
+    await _run_brief(update, context, user, duration=1, count_today=None)
 
 
 async def unknown_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -738,6 +763,7 @@ def main() -> None:
     application = ApplicationBuilder().token(token).post_init(post_init).build()
     application.add_handler(conversation)
     application.add_handler(CommandHandler("brief", brief_command))
+    application.add_handler(CommandHandler("test", test_command))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_message))
 
