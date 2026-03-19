@@ -18,25 +18,7 @@ def _ensure_ffmpeg() -> str:
     ffmpeg_path = shutil.which("ffmpeg")
     if ffmpeg_path:
         return ffmpeg_path
-
-    try:
-        subprocess.run(
-            ["brew", "install", "ffmpeg"],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-    except FileNotFoundError as exc:
-        raise EnvironmentError("ffmpeg is not installed and Homebrew is not available.") from exc
-    except subprocess.CalledProcessError as exc:
-        output = (exc.stdout or "").strip()
-        raise RuntimeError(f"Failed to install ffmpeg via Homebrew: {output}") from exc
-
-    ffmpeg_path = shutil.which("ffmpeg")
-    if not ffmpeg_path:
-        raise EnvironmentError("ffmpeg install command finished, but ffmpeg was not found in PATH.")
-    return ffmpeg_path
+    raise EnvironmentError("ffmpeg is not installed. Add it via nixpacks.toml on Railway or install locally.")
 
 
 def _merge_mp3_chunks(chunk_paths: List[Path], output_file: Path, ffmpeg_path: str) -> None:
