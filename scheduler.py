@@ -19,7 +19,7 @@ from tts import generate_audio
 LOGGER = logging.getLogger(__name__)
 BASE_DIR = Path("~/ClaudeWorkspace/audio-briefing").expanduser()
 RIGA_TZ = ZoneInfo("Europe/Riga")
-ALL_SOURCES = ["BBC", "Bloomberg", "TechCrunch"]
+ALL_SOURCES = list(RSS_FEEDS.keys())
 SCHEDULER_KEY = "_daily_brief_scheduler"
 
 
@@ -30,6 +30,12 @@ def _parse_sources_from_db(value: Optional[str]) -> List[str]:
     parsed = [item.strip() for item in value.split(",") if item.strip()]
     valid_sources = [source for source in parsed if source in RSS_FEEDS]
     return valid_sources or list(ALL_SOURCES)
+
+
+def _parse_topics_from_db(value: Optional[str]) -> Optional[List[str]]:
+    if not value or value.strip().lower() == "all":
+        return None
+    return [t.strip() for t in value.split(",") if t.strip()]
 
 
 def _normalize_hhmm(value: Optional[str]) -> Optional[str]:
@@ -49,12 +55,14 @@ def _format_weekday_date(dt: datetime) -> str:
 async def _generate_brief_audio_for_user(user: Dict[str, object]) -> Tuple[str, int]:
     duration = int(user.get("duration_minutes") or 10)
     selected_sources = _parse_sources_from_db(user.get("sources"))
+    topics = _parse_topics_from_db(user.get("topics"))
     user_id = str(user.get("user_id") or "local")
 
     stories = await asyncio.to_thread(
         aggregate_stories,
         stories_per_source=5,
         sources=selected_sources,
+        topics=topics,
     )
     if not stories:
         raise RuntimeError("No stories returned from aggregator.")

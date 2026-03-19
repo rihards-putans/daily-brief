@@ -29,7 +29,7 @@ from tts import generate_audio
 LOGGER = logging.getLogger(__name__)
 BASE_DIR = Path("~/ClaudeWorkspace/audio-briefing").expanduser()
 RIGA_TZ = ZoneInfo("Europe/Riga")
-ALL_SOURCES = ["BBC", "Bloomberg", "TechCrunch"]
+ALL_SOURCES = list(RSS_FEEDS.keys())
 VALID_DURATIONS = {5, 10, 15, 20, 30}
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
@@ -40,9 +40,18 @@ WELCOME_PROMPT = (
     "matter to you? (e.g. tech, finance, world news, politics, crypto) — or just type "
     "'all' for everything"
 )
+_SOURCES_MENU = (
+    "General: BBC, Guardian, Al Jazeera, NPR\n"
+    "Tech: TechCrunch, The Verge, Wired, Ars Technica, Hacker News, MIT Tech Review\n"
+    "Finance: Bloomberg, CNBC, Forbes\n"
+    "Crypto: CoinDesk, CoinTelegraph\n"
+    "Science: Science Daily  |  Sports: BBC Sport"
+)
 SOURCES_PROMPT = (
-    "Which sources do you want? Reply with any combination: BBC, Bloomberg, TechCrunch — "
-    "or 'all'"
+    "Which sources do you want included?\n\n"
+    f"{_SOURCES_MENU}\n\n"
+    "Type any combination of names, or 'all'.\n"
+    "Tip: if you set topics above, those already pull from across the web — sources add extra depth."
 )
 DURATION_PROMPT = (
     "How long should your daily brief be? Reply with a number in minutes "
@@ -81,16 +90,21 @@ def _parse_sources_input(value: str) -> Optional[List[str]]:
     cleaned = value.strip().lower()
     if not cleaned:
         return None
-    if cleaned == "all":
+    if cleaned in ("all", "any", "everything"):
         return list(ALL_SOURCES)
 
+    words = [w for w in cleaned.split() if len(w) > 2]
     selected: List[str] = []
-    if "bbc" in cleaned:
-        selected.append("BBC")
-    if "bloomberg" in cleaned:
-        selected.append("Bloomberg")
-    if "techcrunch" in cleaned or "tech crunch" in cleaned:
-        selected.append("TechCrunch")
+    for source_name in RSS_FEEDS.keys():
+        source_lower = source_name.lower()
+        normalized = source_lower.replace(" ", "")
+        # Full name match or no-space match
+        if source_lower in cleaned or normalized in cleaned.replace(" ", ""):
+            selected.append(source_name)
+            continue
+        # Word-level match: any input word appears in the source name
+        if any(word in source_lower for word in words):
+            selected.append(source_name)
     return selected or None
 
 
@@ -103,6 +117,12 @@ def _parse_sources_from_db(value: Optional[str]) -> List[str]:
     return valid_sources or list(ALL_SOURCES)
 
 
+def _parse_topics_from_db(value: Optional[str]) -> Optional[List[str]]:
+    if not value or value.strip().lower() == "all":
+        return None
+    return [t.strip() for t in value.split(",") if t.strip()]
+
+
 def _settings_prompt_for_field(field: str, user: Dict[str, object]) -> str:
     if field == "topics":
         current_topics = str(user.get("topics") or "").strip() or "all"
@@ -111,9 +131,9 @@ def _settings_prompt_for_field(field: str, user: Dict[str, object]) -> str:
     if field == "sources":
         current_sources = ", ".join(_parse_sources_from_db(user.get("sources")))
         return (
-            f"Current sources: {current_sources}. "
-            "Which sources do you want now? Reply with any combination: BBC, Bloomberg, "
-            "TechCrunch — or 'all'"
+            f"Current sources: {current_sources}.\n\n"
+            f"{_SOURCES_MENU}\n\n"
+            "Type any combination of names, or 'all'."
         )
 
     if field == "duration_minutes":
@@ -257,7 +277,7 @@ async def sources_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     sources = _parse_sources_input(update.message.text or "")
     if not sources:
         await update.message.reply_text(
-            "Please choose from BBC, Bloomberg, TechCrunch, or type 'all'."
+            "Couldn't match any sources. Type names from the list, or 'all'."
         )
         if settings_field == "sources":
             user = get_user(str(update.effective_user.id))
@@ -428,6 +448,7 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     duration = int(user.get("duration_minutes") or 10)
     selected_sources = _parse_sources_from_db(user.get("sources"))
+    topics = _parse_topics_from_db(user.get("topics"))
 
     await update.message.reply_text("Generating your brief... this takes about 30 seconds ⏳")
 
@@ -436,6 +457,7 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             aggregate_stories,
             stories_per_source=5,
             sources=selected_sources,
+            topics=topics,
         )
         if not stories:
             raise RuntimeError("No stories returned from aggregator.")
