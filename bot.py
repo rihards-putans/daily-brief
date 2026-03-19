@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -6,6 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
+
+from anthropic import Anthropic
 
 from dotenv import load_dotenv
 from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
@@ -81,6 +84,47 @@ SETTINGS_FIELD_BY_OPTION = {
     "4": ("delivery_time", DELIVERY_TIME),
     "5": ("recency_hours", RECENCY),
 }
+
+
+_TOPIC_EXTRACTION_SYSTEM = (
+    "You extract news topics from user input. Return a JSON array of short topic strings only. No other text."
+)
+_TOPIC_EXTRACTION_PROMPT = """\
+Extract the distinct news topics the user wants to follow as separate topics.
+Return ONLY a JSON array of concise topic strings.
+
+Examples:
+"bitcoin and iran war" → ["Bitcoin", "Iran war"]
+"solana, ukraine and apple" → ["Solana", "Ukraine", "Apple"]
+"tech finance politics" → ["Tech", "Finance", "Politics"]
+"crypto" → ["Crypto"]
+"everything about elon musk and also space news" → ["Elon Musk", "Space"]
+
+User input: {raw_input}"""
+
+
+def _extract_topics_with_haiku(raw_input: str) -> List[str]:
+    """Use Haiku to extract distinct topics from any natural language input."""
+    try:
+        client = Anthropic()
+        response = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=100,
+            system=_TOPIC_EXTRACTION_SYSTEM,
+            messages=[{
+                "role": "user",
+                "content": _TOPIC_EXTRACTION_PROMPT.format(raw_input=raw_input),
+            }],
+        )
+        text = response.content[0].text.strip()
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+        topics = json.loads(text)
+        return [str(t).strip() for t in topics if str(t).strip()]
+    except Exception:
+        LOGGER.warning("Haiku topic extraction failed for '%s'; falling back to split.", raw_input)
+        parts = re.split(r",|\band\b", raw_input, flags=re.IGNORECASE)
+        return [p.strip() for p in parts if p.strip()] or [raw_input]
 
 
 def _settings_keyboard() -> ReplyKeyboardMarkup:
@@ -335,8 +379,8 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def topics_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     settings_field = context.user_data.get("settings_field")
-    topics = (update.message.text or "").strip()
-    if not topics:
+    raw_input = (update.message.text or "").strip()
+    if not raw_input:
         if settings_field == "topics":
             user = get_user(str(update.effective_user.id))
             if not user:
@@ -348,13 +392,26 @@ async def topics_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
             await update.message.reply_text(WELCOME_PROMPT)
         return TOPICS
 
+    extracted = await asyncio.to_thread(_extract_topics_with_haiku, raw_input)
+    topics_str = ", ".join(extracted)
+    n = len(extracted)
+    if n == 1:
+        confirmation = f"Got it — tracking: {topics_str}."
+    else:
+        confirmation = (
+            f"Got it — I'll track {n} topics separately: {topics_str}. "
+            "Each gets its own segment in your brief."
+        )
+
     if settings_field == "topics":
+        await update.message.reply_text(confirmation)
         return await _finish_single_setting_update(
-            update, context, "topics", topics, topics, "Topics"
+            update, context, "topics", topics_str, topics_str, "Topics"
         )
 
     onboarding = context.user_data.setdefault("onboarding", {})
-    onboarding["topics"] = topics
+    onboarding["topics"] = topics_str
+    await update.message.reply_text(confirmation)
     await update.message.reply_text(SOURCES_PROMPT)
     return SOURCES
 
