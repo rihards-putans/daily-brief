@@ -532,6 +532,14 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+async def unknown_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Catch-all for text messages outside of any conversation (e.g. after a redeploy)."""
+    await update.message.reply_text(
+        "Use /brief to get your brief, /settings to update preferences, or /help for all commands.",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+
 async def post_init(application: Application) -> None:
     start_scheduler(application)
 
@@ -576,6 +584,7 @@ def main() -> None:
     application.add_handler(conversation)
     application.add_handler(CommandHandler("brief", brief_command))
     application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_message))
 
     application.run_polling()
 
