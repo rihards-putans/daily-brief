@@ -1,6 +1,9 @@
 import os
 from datetime import datetime
 from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+_RIGA_TZ = ZoneInfo("Europe/Riga")
 
 from anthropic import Anthropic
 
@@ -12,7 +15,7 @@ def _ordinal_suffix(n: int) -> str:
 
 
 def _spoken_date() -> str:
-    now = datetime.now()
+    now = datetime.now(_RIGA_TZ)
     day = now.day
     return now.strftime(f"%A, {day}{_ordinal_suffix(day)} of %B")
 
