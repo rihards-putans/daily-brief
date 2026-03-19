@@ -3,7 +3,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DB_PATH = Path("~/ClaudeWorkspace/audio-briefing/users.db").expanduser()
+_DATA_DIR = Path("/data") if Path("/data").exists() else Path("~/ClaudeWorkspace/audio-briefing").expanduser()
+DB_PATH = _DATA_DIR / "users.db"
 
 
 def _connect() -> sqlite3.Connection:
