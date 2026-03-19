@@ -33,7 +33,7 @@ ALL_SOURCES = ["BBC", "Bloomberg", "TechCrunch"]
 VALID_DURATIONS = {5, 10, 15, 20, 30}
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
-TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL = range(5)
+TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU = range(6)
 
 WELCOME_PROMPT = (
     "Hey! I'm your personal news briefer. Let's get you set up. First — what topics "
@@ -61,6 +61,20 @@ HELP_TEXT = (
     "/settings — update your preferences\n"
     "/start — redo onboarding"
 )
+SETTINGS_MENU_PROMPT = (
+    "What would you like to update?\n"
+    "1. Topics\n"
+    "2. Sources\n"
+    "3. Duration\n"
+    "4. Delivery time\n"
+    "Reply with a number."
+)
+SETTINGS_FIELD_BY_OPTION = {
+    "1": ("topics", TOPICS),
+    "2": ("sources", SOURCES),
+    "3": ("duration_minutes", DURATION),
+    "4": ("delivery_time", DELIVERY_TIME),
+}
 
 
 def _parse_sources_input(value: str) -> Optional[List[str]]:
@@ -87,6 +101,56 @@ def _parse_sources_from_db(value: Optional[str]) -> List[str]:
     parsed = [item.strip() for item in value.split(",") if item.strip()]
     valid_sources = [source for source in parsed if source in RSS_FEEDS]
     return valid_sources or list(ALL_SOURCES)
+
+
+def _settings_prompt_for_field(field: str, user: Dict[str, object]) -> str:
+    if field == "topics":
+        current_topics = str(user.get("topics") or "").strip() or "all"
+        return f"Current topics: {current_topics}. What topics matter to you now?"
+
+    if field == "sources":
+        current_sources = ", ".join(_parse_sources_from_db(user.get("sources")))
+        return (
+            f"Current sources: {current_sources}. "
+            "Which sources do you want now? Reply with any combination: BBC, Bloomberg, "
+            "TechCrunch — or 'all'"
+        )
+
+    if field == "duration_minutes":
+        try:
+            current_duration = int(user.get("duration_minutes") or 10)
+        except (TypeError, ValueError):
+            current_duration = 10
+        return (
+            f"Current duration: {current_duration} minutes. "
+            "How long should your daily brief be? Reply with a number in minutes "
+            "(5, 10, 15, 20, or 30)"
+        )
+
+    current_delivery_time = str(user.get("delivery_time") or "").strip() or "not set"
+    return (
+        f"Current delivery time: {current_delivery_time}. "
+        "What time should I send your daily brief? (e.g. 08:00) — use 24h format, "
+        "Riga timezone"
+    )
+
+
+async def _finish_single_setting_update(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    field: str,
+    value: object,
+    confirmation: str,
+) -> int:
+    user_id = str(update.effective_user.id)
+    updated = update_user(user_id, **{field: value})
+    context.user_data.pop("settings_field", None)
+    if not updated:
+        await update.message.reply_text("Please run /start first so I can set up your briefing.")
+        return ConversationHandler.END
+
+    await update.message.reply_text(confirmation)
+    return ConversationHandler.END
 
 
 def _valid_time(value: str) -> bool:
@@ -118,23 +182,69 @@ def _player_url(user_id: str) -> str:
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.pop("settings_field", None)
     context.user_data["onboarding"] = {}
     await update.message.reply_text(WELCOME_PROMPT)
     return TOPICS
 
 
 async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data["onboarding"] = {}
-    await update.message.reply_text("Let's update your preferences.")
-    await update.message.reply_text(WELCOME_PROMPT)
-    return TOPICS
+    user_id = str(update.effective_user.id)
+    user = get_user(user_id)
+    context.user_data.pop("onboarding", None)
+    context.user_data.pop("settings_field", None)
+    if not user:
+        await update.message.reply_text("Please run /start first so I can set up your briefing.")
+        return ConversationHandler.END
+
+    await update.message.reply_text(SETTINGS_MENU_PROMPT)
+    return SETTINGS_MENU
+
+
+async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    choice = (update.message.text or "").strip()
+    selected = SETTINGS_FIELD_BY_OPTION.get(choice)
+    if not selected:
+        await update.message.reply_text("Please reply with 1, 2, 3, or 4.")
+        await update.message.reply_text(SETTINGS_MENU_PROMPT)
+        return SETTINGS_MENU
+
+    user_id = str(update.effective_user.id)
+    user = get_user(user_id)
+    if not user:
+        context.user_data.pop("settings_field", None)
+        await update.message.reply_text("Please run /start first so I can set up your briefing.")
+        return ConversationHandler.END
+
+    field, next_state = selected
+    context.user_data["settings_field"] = field
+    await update.message.reply_text(_settings_prompt_for_field(field, user))
+    return next_state
 
 
 async def topics_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    settings_field = context.user_data.get("settings_field")
     topics = (update.message.text or "").strip()
     if not topics:
-        await update.message.reply_text(WELCOME_PROMPT)
+        if settings_field == "topics":
+            user = get_user(str(update.effective_user.id))
+            if not user:
+                context.user_data.pop("settings_field", None)
+                await update.message.reply_text("Please run /start first so I can set up your briefing.")
+                return ConversationHandler.END
+            await update.message.reply_text(_settings_prompt_for_field("topics", user))
+        else:
+            await update.message.reply_text(WELCOME_PROMPT)
         return TOPICS
+
+    if settings_field == "topics":
+        return await _finish_single_setting_update(
+            update,
+            context,
+            "topics",
+            topics,
+            f"Updated topics: {topics}.",
+        )
 
     onboarding = context.user_data.setdefault("onboarding", {})
     onboarding["topics"] = topics
@@ -143,13 +253,32 @@ async def topics_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 
 
 async def sources_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    settings_field = context.user_data.get("settings_field")
     sources = _parse_sources_input(update.message.text or "")
     if not sources:
         await update.message.reply_text(
             "Please choose from BBC, Bloomberg, TechCrunch, or type 'all'."
         )
-        await update.message.reply_text(SOURCES_PROMPT)
+        if settings_field == "sources":
+            user = get_user(str(update.effective_user.id))
+            if not user:
+                context.user_data.pop("settings_field", None)
+                await update.message.reply_text("Please run /start first so I can set up your briefing.")
+                return ConversationHandler.END
+            await update.message.reply_text(_settings_prompt_for_field("sources", user))
+        else:
+            await update.message.reply_text(SOURCES_PROMPT)
         return SOURCES
+
+    if settings_field == "sources":
+        source_text = ", ".join(sources)
+        return await _finish_single_setting_update(
+            update,
+            context,
+            "sources",
+            sources,
+            f"Updated sources: {source_text}.",
+        )
 
     onboarding = context.user_data.setdefault("onboarding", {})
     onboarding["sources"] = sources
@@ -158,6 +287,7 @@ async def sources_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 
 async def duration_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    settings_field = context.user_data.get("settings_field")
     value = (update.message.text or "").strip()
     try:
         duration = int(value)
@@ -168,8 +298,25 @@ async def duration_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         await update.message.reply_text(
             "Please reply with one of: 5, 10, 15, 20, 30."
         )
-        await update.message.reply_text(DURATION_PROMPT)
+        if settings_field == "duration_minutes":
+            user = get_user(str(update.effective_user.id))
+            if not user:
+                context.user_data.pop("settings_field", None)
+                await update.message.reply_text("Please run /start first so I can set up your briefing.")
+                return ConversationHandler.END
+            await update.message.reply_text(_settings_prompt_for_field("duration_minutes", user))
+        else:
+            await update.message.reply_text(DURATION_PROMPT)
         return DURATION
+
+    if settings_field == "duration_minutes":
+        return await _finish_single_setting_update(
+            update,
+            context,
+            "duration_minutes",
+            duration,
+            f"Updated duration: {duration} minutes.",
+        )
 
     onboarding = context.user_data.setdefault("onboarding", {})
     onboarding["duration_minutes"] = duration
@@ -178,11 +325,29 @@ async def duration_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
 
 async def delivery_time_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    settings_field = context.user_data.get("settings_field")
     delivery_time = (update.message.text or "").strip()
     if not _valid_time(delivery_time):
         await update.message.reply_text("Please use HH:MM in 24h format, for example 08:00.")
-        await update.message.reply_text(TIME_PROMPT)
+        if settings_field == "delivery_time":
+            user = get_user(str(update.effective_user.id))
+            if not user:
+                context.user_data.pop("settings_field", None)
+                await update.message.reply_text("Please run /start first so I can set up your briefing.")
+                return ConversationHandler.END
+            await update.message.reply_text(_settings_prompt_for_field("delivery_time", user))
+        else:
+            await update.message.reply_text(TIME_PROMPT)
         return DELIVERY_TIME
+
+    if settings_field == "delivery_time":
+        return await _finish_single_setting_update(
+            update,
+            context,
+            "delivery_time",
+            delivery_time,
+            f"Updated delivery time: {delivery_time} (Riga timezone).",
+        )
 
     onboarding = context.user_data.setdefault("onboarding", {})
     onboarding["delivery_time"] = delivery_time
@@ -232,6 +397,7 @@ async def email_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.pop("onboarding", None)
+    context.user_data.pop("settings_field", None)
     await update.message.reply_text("Onboarding cancelled. Use /start to begin again.")
     return ConversationHandler.END
 
@@ -340,6 +506,9 @@ def main() -> None:
             CommandHandler("settings", settings_command),
         ],
         states={
+            SETTINGS_MENU: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, settings_menu_step)
+            ],
             TOPICS: [MessageHandler(filters.TEXT & ~filters.COMMAND, topics_step)],
             SOURCES: [MessageHandler(filters.TEXT & ~filters.COMMAND, sources_step)],
             DURATION: [MessageHandler(filters.TEXT & ~filters.COMMAND, duration_step)],
