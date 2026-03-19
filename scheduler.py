@@ -10,10 +10,10 @@ from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
 from telegram.ext import Application
 
-from aggregator import RSS_FEEDS, aggregate_stories
+from aggregator import RSS_FEEDS, aggregate_stories, aggregate_stories_per_topic, allocate_duration
 from database import list_users, reset_daily_brief_count
 from player import PUBLIC_PLAYER_BASE_URL
-from scriptwriter import generate_script
+from scriptwriter import generate_script, generate_script_segmented
 from tts import generate_audio
 
 LOGGER = logging.getLogger(__name__)
@@ -81,20 +81,34 @@ async def _generate_brief_audio_for_user(user: Dict[str, object]) -> Tuple[str, 
     recency_hours = _parse_recency_from_db(user.get("recency_hours"))
     greeting = _compute_greeting(user.get("delivery_time"))
 
-    stories = await asyncio.to_thread(
-        aggregate_stories,
-        stories_per_source=5,
-        sources=selected_sources,
-        topics=topics,
-        recency_hours=recency_hours,
-    )
-    if not stories:
-        raise RuntimeError("No stories returned from aggregator.")
-
-    script = await asyncio.to_thread(
-        generate_script, stories, duration,
-        greeting=greeting, topics=topics, recency_hours=recency_hours,
-    )
+    if topics:
+        topic_buckets = await asyncio.to_thread(
+            aggregate_stories_per_topic,
+            topics=topics,
+            sources=selected_sources,
+            recency_hours=recency_hours,
+        )
+        allocations = allocate_duration(topic_buckets, duration * 60)
+        if not any(topic_buckets.values()):
+            raise RuntimeError("No stories found in any topic bucket.")
+        script = await asyncio.to_thread(
+            generate_script_segmented,
+            topic_buckets, allocations, duration, greeting,
+        )
+    else:
+        stories = await asyncio.to_thread(
+            aggregate_stories,
+            stories_per_source=5,
+            sources=selected_sources,
+            topics=topics,
+            recency_hours=recency_hours,
+        )
+        if not stories:
+            raise RuntimeError("No stories returned from aggregator.")
+        script = await asyncio.to_thread(
+            generate_script, stories, duration,
+            greeting=greeting, topics=topics, recency_hours=recency_hours,
+        )
     audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id)
     return audio_path, duration
 

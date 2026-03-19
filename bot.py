@@ -19,11 +19,11 @@ from telegram.ext import (
     filters,
 )
 
-from aggregator import RSS_FEEDS, aggregate_stories
+from aggregator import RSS_FEEDS, aggregate_stories, aggregate_stories_per_topic, allocate_duration
 from database import create_user, get_user, update_user
 from player import PUBLIC_PLAYER_BASE_URL, start_player_server
 from scheduler import start_scheduler
-from scriptwriter import generate_script
+from scriptwriter import generate_script, generate_script_segmented
 from tts import generate_audio
 
 LOGGER = logging.getLogger(__name__)
@@ -548,9 +548,9 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     count_today = _daily_count_for_today(user, today)
     delivery_time = user.get("delivery_time") or "your scheduled time"
 
-    if count_today >= 2:
+    if count_today >= 5:
         await update.message.reply_text(
-            "You've already used your 2 on-demand briefs today. "
+            "You've already used your 5 on-demand briefs today. "
             f"Your next one arrives tomorrow at {delivery_time}."
         )
         return
@@ -564,24 +564,35 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text("Generating your brief... this takes about 30 seconds ⏳")
 
     try:
-        stories = await asyncio.to_thread(
-            aggregate_stories,
-            stories_per_source=5,
-            sources=selected_sources,
-            topics=topics,
-            recency_hours=recency_hours,
-        )
-        if not stories:
-            raise RuntimeError("No stories returned from aggregator.")
-
-        script = await asyncio.to_thread(
-            generate_script,
-            stories,
-            duration,
-            greeting=greeting,
-            topics=topics,
-            recency_hours=recency_hours,
-        )
+        if topics:
+            topic_buckets = await asyncio.to_thread(
+                aggregate_stories_per_topic,
+                topics=topics,
+                sources=selected_sources,
+                recency_hours=recency_hours,
+            )
+            allocations = allocate_duration(topic_buckets, duration * 60)
+            if not any(topic_buckets.values()):
+                raise RuntimeError("No stories found in any topic bucket.")
+            script = await asyncio.to_thread(
+                generate_script_segmented,
+                topic_buckets, allocations, duration, greeting,
+            )
+        else:
+            stories = await asyncio.to_thread(
+                aggregate_stories,
+                stories_per_source=5,
+                sources=selected_sources,
+                topics=topics,
+                recency_hours=recency_hours,
+            )
+            if not stories:
+                raise RuntimeError("No stories returned from aggregator.")
+            script = await asyncio.to_thread(
+                generate_script,
+                stories, duration,
+                greeting=greeting, topics=topics, recency_hours=recency_hours,
+            )
         audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id)
     except Exception:
         LOGGER.exception("Brief generation failed for user %s", user_id)
