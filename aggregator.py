@@ -233,8 +233,9 @@ def _score_story_haiku(story: Dict, topic: str) -> Dict:
             }],
         )
         text = response.content[0].text.strip()
-        if not text:
-            raise ValueError("Empty response from Haiku")
+        # Haiku sometimes wraps response in ```json ... ``` fences
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
         scored = json.loads(text)
         story["haiku_relevance_score"] = int(scored["relevance_score"])
         story["haiku_reason"] = scored.get("reason", "")
