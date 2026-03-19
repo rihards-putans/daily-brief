@@ -232,7 +232,10 @@ def _score_story_haiku(story: Dict, topic: str) -> Dict:
                 ),
             }],
         )
-        scored = json.loads(response.content[0].text)
+        text = response.content[0].text.strip()
+        if not text:
+            raise ValueError("Empty response from Haiku")
+        scored = json.loads(text)
         story["haiku_relevance_score"] = int(scored["relevance_score"])
         story["haiku_reason"] = scored.get("reason", "")
     except Exception as exc:
@@ -240,7 +243,7 @@ def _score_story_haiku(story: Dict, topic: str) -> Dict:
             "Haiku scoring failed for '%s': %s — keeping story (fail open).",
             story.get("title", ""), exc,
         )
-        story["haiku_relevance_score"] = 5  # fail open: neutral score
+        story["haiku_relevance_score"] = 7  # fail open: above threshold, story survives
     return story
 
 
@@ -254,7 +257,7 @@ def haiku_relevance_filter(stories: List[Dict], topic: str, threshold: int = 6) 
         return []
 
     scored: List[Optional[Dict]] = [None] * len(stories)
-    with ThreadPoolExecutor(max_workers=min(len(stories), 10)) as executor:
+    with ThreadPoolExecutor(max_workers=min(len(stories), 4)) as executor:
         future_to_idx = {
             executor.submit(_score_story_haiku, story, topic): i
             for i, story in enumerate(stories)
