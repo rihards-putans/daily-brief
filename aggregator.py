@@ -14,13 +14,20 @@ import requests
 LOGGER = logging.getLogger(__name__)
 
 # Curated source library — reliable public RSS feeds
-# Reuters and NYT excluded: known to block server IPs
+# Reuters and NYT: known to block server/cloud IPs — use topics (Google News) to reach them
 RSS_FEEDS = {
     # General News
     "BBC": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "BBC Tech": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "Guardian": "https://www.theguardian.com/world/rss",
     "Al Jazeera": "https://www.aljazeera.com/xml/rss/all.xml",
     "NPR": "https://feeds.npr.org/1001/rss.xml",
+    "The Independent": "https://www.independent.co.uk/news/rss",
+    "Axios": "https://api.axios.com/feed/",
+    # Politics
+    "Politico": "https://www.politico.com/rss/politicopicks.xml",
+    "The Hill": "https://thehill.com/feed/",
+    "Vox": "https://www.vox.com/rss/index.xml",
     # Tech
     "TechCrunch": "https://techcrunch.com/feed/",
     "The Verge": "https://www.theverge.com/rss/index.xml",
@@ -28,19 +35,33 @@ RSS_FEEDS = {
     "Ars Technica": "https://feeds.arstechnica.com/arstechnica/index",
     "Hacker News": "https://news.ycombinator.com/rss",
     "MIT Tech Review": "https://www.technologyreview.com/feed/",
+    "Engadget": "https://www.engadget.com/rss.xml",
+    "VentureBeat": "https://feeds.feedburner.com/venturebeat/SZYF",
+    "9to5Mac": "https://9to5mac.com/feed/",
+    "MacRumors": "https://feeds.macrumors.com/MacRumors-All",
     # Finance
     "Bloomberg": "https://feeds.bloomberg.com/markets/news.rss",
     "CNBC": "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
     "Forbes": "https://www.forbes.com/innovation/feed/",
+    "MarketWatch": "https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines",
     # Crypto
     "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "CoinTelegraph": "https://cointelegraph.com/rss",
+    "Decrypt": "https://decrypt.co/feed",
+    "Bitcoin Magazine": "https://bitcoinmagazine.com/.rss/full/",
     # Science
     "Science Daily": "https://www.sciencedaily.com/rss/top/science.xml",
+    "New Scientist": "https://www.newscientist.com/feed/home/",
+    # Entertainment
+    "Variety": "https://variety.com/feed/",
+    "Rolling Stone": "https://www.rollingstone.com/feed/",
+    # Gaming
+    "IGN": "https://feeds.feedburner.com/ign/all",
+    "Kotaku": "https://kotaku.com/rss",
+    "Polygon": "https://www.polygon.com/rss/index.xml",
     # Sports
     "BBC Sport": "https://feeds.bbci.co.uk/sport/rss.xml",
-    # BBC Tech (supplemental)
-    "BBC Tech": "https://feeds.bbci.co.uk/news/technology/rss.xml",
+    "ESPN": "https://www.espn.com/espn/rss/news",
 }
 
 _DEFAULT_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; DailyBriefBot/1.0)"}

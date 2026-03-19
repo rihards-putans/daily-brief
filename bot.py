@@ -41,11 +41,15 @@ WELCOME_PROMPT = (
     "'all' for everything"
 )
 _SOURCES_MENU = (
-    "General: BBC, Guardian, Al Jazeera, NPR\n"
-    "Tech: TechCrunch, The Verge, Wired, Ars Technica, Hacker News, MIT Tech Review\n"
-    "Finance: Bloomberg, CNBC, Forbes\n"
-    "Crypto: CoinDesk, CoinTelegraph\n"
-    "Science: Science Daily  |  Sports: BBC Sport"
+    "General: BBC, Guardian, Al Jazeera, NPR, The Independent, Axios\n"
+    "Politics: Politico, The Hill, Vox\n"
+    "Tech: TechCrunch, The Verge, Wired, Ars Technica, Hacker News, MIT Tech Review, Engadget, VentureBeat, 9to5Mac, MacRumors\n"
+    "Finance: Bloomberg, CNBC, Forbes, MarketWatch\n"
+    "Crypto: CoinDesk, CoinTelegraph, Decrypt, Bitcoin Magazine\n"
+    "Science: Science Daily, New Scientist\n"
+    "Entertainment: Variety, Rolling Stone\n"
+    "Gaming: IGN, Kotaku, Polygon\n"
+    "Sports: BBC Sport, ESPN"
 )
 SOURCES_PROMPT = (
     "Which sources do you want included?\n\n"
