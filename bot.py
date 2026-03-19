@@ -8,10 +8,11 @@ from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     ConversationHandler,
@@ -70,20 +71,25 @@ HELP_TEXT = (
     "/settings — update your preferences\n"
     "/start — redo onboarding"
 )
-SETTINGS_MENU_PROMPT = (
-    "What would you like to update?\n"
-    "1. Topics\n"
-    "2. Sources\n"
-    "3. Duration\n"
-    "4. Delivery time\n"
-    "Reply with a number."
-)
 SETTINGS_FIELD_BY_OPTION = {
     "1": ("topics", TOPICS),
     "2": ("sources", SOURCES),
     "3": ("duration_minutes", DURATION),
     "4": ("delivery_time", DELIVERY_TIME),
 }
+
+
+def _settings_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("Topics", callback_data="setting_1"),
+            InlineKeyboardButton("Sources", callback_data="setting_2"),
+        ],
+        [
+            InlineKeyboardButton("Duration", callback_data="setting_3"),
+            InlineKeyboardButton("Delivery time", callback_data="setting_4"),
+        ],
+    ])
 
 
 def _parse_sources_input(value: str) -> Optional[List[str]]:
@@ -160,7 +166,8 @@ async def _finish_single_setting_update(
     context: ContextTypes.DEFAULT_TYPE,
     field: str,
     value: object,
-    confirmation: str,
+    display_value: str,
+    field_label: str,
 ) -> int:
     user_id = str(update.effective_user.id)
     updated = update_user(user_id, **{field: value})
@@ -169,7 +176,9 @@ async def _finish_single_setting_update(
         await update.message.reply_text("Please run /start first so I can set up your briefing.")
         return ConversationHandler.END
 
-    await update.message.reply_text(confirmation)
+    await update.message.reply_text(
+        f"{field_label} updated.\n\nNow set to: {display_value}\n\nUse /settings to change anything else or /brief to get a brief now."
+    )
     return ConversationHandler.END
 
 
@@ -217,28 +226,42 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.message.reply_text("Please run /start first so I can set up your briefing.")
         return ConversationHandler.END
 
-    await update.message.reply_text(SETTINGS_MENU_PROMPT)
+    topics = str(user.get("topics") or "not set")
+    sources = ", ".join(_parse_sources_from_db(user.get("sources")))
+    duration = int(user.get("duration_minutes") or 10)
+    delivery = str(user.get("delivery_time") or "not set")
+
+    summary = (
+        "Your current settings:\n\n"
+        f"Topics: {topics}\n"
+        f"Sources: {sources}\n"
+        f"Duration: {duration} min\n"
+        f"Delivery time: {delivery} (Riga timezone)\n\n"
+        "What would you like to update?"
+    )
+    await update.message.reply_text(summary, reply_markup=_settings_keyboard())
     return SETTINGS_MENU
 
 
-async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    choice = (update.message.text or "").strip()
+async def settings_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data or ""
+    choice = data.replace("setting_", "")
     selected = SETTINGS_FIELD_BY_OPTION.get(choice)
     if not selected:
-        await update.message.reply_text("Please reply with 1, 2, 3, or 4.")
-        await update.message.reply_text(SETTINGS_MENU_PROMPT)
         return SETTINGS_MENU
 
-    user_id = str(update.effective_user.id)
+    user_id = str(query.from_user.id)
     user = get_user(user_id)
     if not user:
-        context.user_data.pop("settings_field", None)
-        await update.message.reply_text("Please run /start first so I can set up your briefing.")
+        await query.message.reply_text("Please run /start first so I can set up your briefing.")
         return ConversationHandler.END
 
     field, next_state = selected
     context.user_data["settings_field"] = field
-    await update.message.reply_text(_settings_prompt_for_field(field, user))
+    await query.message.reply_text(_settings_prompt_for_field(field, user))
     return next_state
 
 
@@ -259,11 +282,7 @@ async def topics_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 
     if settings_field == "topics":
         return await _finish_single_setting_update(
-            update,
-            context,
-            "topics",
-            topics,
-            f"Updated topics: {topics}.",
+            update, context, "topics", topics, topics, "Topics"
         )
 
     onboarding = context.user_data.setdefault("onboarding", {})
@@ -293,11 +312,7 @@ async def sources_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     if settings_field == "sources":
         source_text = ", ".join(sources)
         return await _finish_single_setting_update(
-            update,
-            context,
-            "sources",
-            sources,
-            f"Updated sources: {source_text}.",
+            update, context, "sources", sources, source_text, "Sources"
         )
 
     onboarding = context.user_data.setdefault("onboarding", {})
@@ -331,11 +346,7 @@ async def duration_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     if settings_field == "duration_minutes":
         return await _finish_single_setting_update(
-            update,
-            context,
-            "duration_minutes",
-            duration,
-            f"Updated duration: {duration} minutes.",
+            update, context, "duration_minutes", duration, f"{duration} minutes", "Duration"
         )
 
     onboarding = context.user_data.setdefault("onboarding", {})
@@ -362,11 +373,7 @@ async def delivery_time_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if settings_field == "delivery_time":
         return await _finish_single_setting_update(
-            update,
-            context,
-            "delivery_time",
-            delivery_time,
-            f"Updated delivery time: {delivery_time} (Riga timezone).",
+            update, context, "delivery_time", delivery_time, f"{delivery_time} Riga time", "Delivery time"
         )
 
     onboarding = context.user_data.setdefault("onboarding", {})
@@ -529,7 +536,7 @@ def main() -> None:
         ],
         states={
             SETTINGS_MENU: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, settings_menu_step)
+                CallbackQueryHandler(settings_menu_callback, pattern="^setting_"),
             ],
             TOPICS: [MessageHandler(filters.TEXT & ~filters.COMMAND, topics_step)],
             SOURCES: [MessageHandler(filters.TEXT & ~filters.COMMAND, sources_step)],
