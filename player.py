@@ -394,15 +394,20 @@ def health_check():
     return "OK"
 
 
+def _run_flask():
+    import logging as _logging
+    port = int(os.getenv("PORT", 5000))
+    _logging.getLogger("player").info(f"Starting Flask player on port {port}")
+    print(f"[player] Starting Flask on port {port}", flush=True)
+    app.run(host="0.0.0.0", port=port, use_reloader=False, threaded=True)
+
+
 def start_player_server() -> None:
     global _server_started
     with _server_lock:
         if _server_started:
             return
-        threading.Thread(
-            target=lambda: app.run(
-                host="0.0.0.0", port=int(os.getenv("PORT", 5000))
-            ),
-            daemon=True,
-        ).start()
+        t = threading.Thread(target=_run_flask, daemon=True)
+        t.start()
         _server_started = True
+        print(f"[player] Thread started: {t.name}", flush=True)
