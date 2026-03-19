@@ -8,11 +8,10 @@ from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.ext import (
     Application,
     ApplicationBuilder,
-    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     ConversationHandler,
@@ -79,17 +78,12 @@ SETTINGS_FIELD_BY_OPTION = {
 }
 
 
-def _settings_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Topics", callback_data="setting_1"),
-            InlineKeyboardButton("Sources", callback_data="setting_2"),
-        ],
-        [
-            InlineKeyboardButton("Duration", callback_data="setting_3"),
-            InlineKeyboardButton("Delivery time", callback_data="setting_4"),
-        ],
-    ])
+def _settings_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [["Topics", "Sources"], ["Duration", "Delivery time"]],
+        one_time_keyboard=True,
+        resize_keyboard=True,
+    )
 
 
 def _parse_sources_input(value: str) -> Optional[List[str]]:
@@ -177,7 +171,8 @@ async def _finish_single_setting_update(
         return ConversationHandler.END
 
     await update.message.reply_text(
-        f"{field_label} updated.\n\nNow set to: {display_value}\n\nUse /settings to change anything else or /brief to get a brief now."
+        f"{field_label} updated.\n\nNow set to: {display_value}\n\nUse /settings to change anything else or /brief to get a brief now.",
+        reply_markup=ReplyKeyboardRemove(),
     )
     return ConversationHandler.END
 
@@ -243,25 +238,52 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     return SETTINGS_MENU
 
 
-async def settings_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    await query.answer()
+async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    choice = (update.message.text or "").strip().lower()
+    choice_map = {
+        "topics": ("1", TOPICS),
+        "sources": ("2", SOURCES),
+        "duration": ("3", DURATION),
+        "delivery time": ("4", DELIVERY_TIME),
+    }
+    # Support both button text and legacy number input
+    matched = choice_map.get(choice)
+    if not matched:
+        num_entry = SETTINGS_FIELD_BY_OPTION.get(choice)
+        if num_entry:
+            matched = (choice, num_entry[1])
 
-    data = query.data or ""
-    choice = data.replace("setting_", "")
-    selected = SETTINGS_FIELD_BY_OPTION.get(choice)
-    if not selected:
+    if not matched:
+        await update.message.reply_text(
+            "Tap one of the buttons below.",
+            reply_markup=_settings_keyboard(),
+        )
         return SETTINGS_MENU
 
-    user_id = str(query.from_user.id)
+    _, next_state = matched
+    field_key_map = {
+        TOPICS: "topics",
+        SOURCES: "sources",
+        DURATION: "duration_minutes",
+        DELIVERY_TIME: "delivery_time",
+    }
+    field = field_key_map[next_state]
+
+    user_id = str(update.effective_user.id)
     user = get_user(user_id)
     if not user:
-        await query.message.reply_text("Please run /start first so I can set up your briefing.")
+        context.user_data.pop("settings_field", None)
+        await update.message.reply_text(
+            "Please run /start first so I can set up your briefing.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
         return ConversationHandler.END
 
-    field, next_state = selected
     context.user_data["settings_field"] = field
-    await query.message.reply_text(_settings_prompt_for_field(field, user))
+    await update.message.reply_text(
+        _settings_prompt_for_field(field, user),
+        reply_markup=ReplyKeyboardRemove(),
+    )
     return next_state
 
 
@@ -536,7 +558,7 @@ def main() -> None:
         ],
         states={
             SETTINGS_MENU: [
-                CallbackQueryHandler(settings_menu_callback, pattern="^setting_"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, settings_menu_step),
             ],
             TOPICS: [MessageHandler(filters.TEXT & ~filters.COMMAND, topics_step)],
             SOURCES: [MessageHandler(filters.TEXT & ~filters.COMMAND, sources_step)],
