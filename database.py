@@ -35,6 +35,9 @@ def _ensure_user_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN recency_hours INTEGER DEFAULT 24")
         conn.execute("UPDATE users SET recency_hours = 24 WHERE recency_hours IS NULL")
 
+    if "voice_name" not in columns:
+        conn.execute("ALTER TABLE users ADD COLUMN voice_name TEXT DEFAULT 'Charon'")
+
     conn.execute(
         """
         UPDATE users
@@ -60,7 +63,8 @@ def init_db() -> None:
                 created_at TEXT,
                 daily_brief_count INTEGER DEFAULT 0,
                 last_brief_date TEXT,
-                recency_hours INTEGER DEFAULT 24
+                recency_hours INTEGER DEFAULT 24,
+                voice_name TEXT DEFAULT 'Charon'
             )
             """
         )
@@ -77,6 +81,7 @@ def create_user(
     delivery_time: Optional[str] = None,
     email: Optional[str] = None,
     recency_hours: int = 24,
+    voice_name: str = "Charon",
 ) -> None:
     init_db()
     created_at = datetime.now(timezone.utc).isoformat()
@@ -85,8 +90,8 @@ def create_user(
             """
             INSERT INTO users (
                 user_id, username, topics, sources, duration_minutes, delivery_time, email, created_at,
-                daily_brief_count, last_brief_date, recency_hours
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                daily_brief_count, last_brief_date, recency_hours, voice_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 str(user_id),
@@ -100,6 +105,7 @@ def create_user(
                 0,
                 None,
                 int(recency_hours),
+                voice_name,
             ),
         )
         conn.commit()
@@ -127,6 +133,7 @@ def update_user(user_id: str, **fields: Any) -> bool:
         "daily_brief_count",
         "last_brief_date",
         "recency_hours",
+        "voice_name",
     }
     updates: Dict[str, Any] = {}
 

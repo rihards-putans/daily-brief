@@ -1,116 +1,99 @@
+import base64
 import os
 import re
 import shutil
 import subprocess
-import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Optional
 
-import requests
+from google import genai
+from google.genai import types
 
-ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
 PRODUCTION_AUDIO_DIR = Path("/data/audio")
 LOCAL_AUDIO_DIR = Path("~/ClaudeWorkspace/audio-briefing/output").expanduser()
+PRODUCTION_SAMPLES_DIR = Path("/data/samples")
+LOCAL_SAMPLES_DIR = Path("~/ClaudeWorkspace/audio-briefing/output/samples").expanduser()
+
+AVAILABLE_VOICES = ["Charon", "Fenrir", "Kore"]
+DEFAULT_VOICE = "Charon"
+
+SAMPLE_TEXT = (
+    "Good morning. This is your daily brief. "
+    "Here's a sample of how I'll sound delivering your news every morning."
+)
+
+_genai_client: Optional[genai.Client] = None
+
+
+def _get_client() -> genai.Client:
+    global _genai_client
+    if _genai_client is None:
+        api_key = os.getenv("GOOGLE_API_KEY")
+        if not api_key:
+            raise EnvironmentError("GOOGLE_API_KEY not found in environment.")
+        _genai_client = genai.Client(api_key=api_key)
+    return _genai_client
 
 
 def _ensure_ffmpeg() -> str:
     ffmpeg_path = shutil.which("ffmpeg")
     if ffmpeg_path:
         return ffmpeg_path
-    raise EnvironmentError("ffmpeg is not installed. Add it via nixpacks.toml on Railway or install locally.")
+    raise EnvironmentError("ffmpeg is not installed.")
 
 
-def _merge_mp3_chunks(chunk_paths: List[Path], output_file: Path, ffmpeg_path: str) -> None:
-    if not chunk_paths:
-        raise ValueError("No MP3 chunks to merge.")
-
-    concat_input = "|".join(str(path) for path in chunk_paths)
+def _pcm_to_mp3(pcm_bytes: bytes, output_path: Path) -> None:
+    """Convert raw PCM (s16le, 24kHz, mono) to MP3 via ffmpeg."""
+    ffmpeg = _ensure_ffmpeg()
+    pcm_path = output_path.with_suffix(".pcm")
+    pcm_path.write_bytes(pcm_bytes)
     try:
         subprocess.run(
-            [
-                ffmpeg_path,
-                "-y",
-                "-loglevel",
-                "error",
-                "-i",
-                f"concat:{concat_input}",
-                "-acodec",
-                "copy",
-                str(output_file),
-            ],
+            [ffmpeg, "-y", "-f", "s16le", "-ar", "24000", "-ac", "1",
+             "-i", str(pcm_path), str(output_path)],
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
-    except subprocess.CalledProcessError as exc:
-        details = (exc.stderr or exc.stdout or "").strip()
-        raise RuntimeError(f"ffmpeg failed while concatenating MP3 chunks: {details}") from exc
+    finally:
+        pcm_path.unlink(missing_ok=True)
 
 
-def _split_long_sentence(sentence: str, max_chars: int) -> List[str]:
-    words = sentence.split()
-    chunks: List[str] = []
-    current = []
-    current_len = 0
-
-    for word in words:
-        add_len = len(word) + (1 if current else 0)
-        if current_len + add_len > max_chars:
-            chunks.append(" ".join(current))
-            current = [word]
-            current_len = len(word)
-        else:
-            current.append(word)
-            current_len += add_len
-
-    if current:
-        chunks.append(" ".join(current))
-
-    return chunks
+def _call_gemini_tts(text: str, voice_name: str) -> bytes:
+    client = _get_client()
+    response = client.models.generate_content(
+        model="gemini-2.5-flash-preview-tts",
+        contents=text,
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                )
+            ),
+        ),
+    )
+    raw = response.candidates[0].content.parts[0].inline_data.data
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)
+    return base64.b64decode(raw)
 
 
-def _chunk_script(script: str, max_chars: int = 4500) -> List[str]:
-    script = re.sub(r"\s+", " ", script).strip()
-    if len(script) <= max_chars:
-        return [script]
-
-    sentences = re.split(r"(?<=[.!?])\s+", script)
-    chunks: List[str] = []
-    current = ""
-
-    for sentence in sentences:
-        sentence = sentence.strip()
-        if not sentence:
-            continue
-
-        if len(sentence) > max_chars:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.extend(_split_long_sentence(sentence, max_chars))
-            continue
-
-        candidate = f"{current} {sentence}".strip() if current else sentence
-        if len(candidate) <= max_chars:
-            current = candidate
-        else:
-            chunks.append(current)
-            current = sentence
-
-    if current:
-        chunks.append(current)
-
-    return chunks
+def _on_railway() -> bool:
+    return Path("/data").is_dir()
 
 
-def _resolve_output_directory(output_dir: Optional[str]) -> Path:
-    if output_dir:
-        return Path(output_dir).expanduser()
-    if PRODUCTION_AUDIO_DIR.is_dir():
-        return PRODUCTION_AUDIO_DIR
-    return LOCAL_AUDIO_DIR
+def _audio_dir() -> Path:
+    d = PRODUCTION_AUDIO_DIR if _on_railway() else LOCAL_AUDIO_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _samples_dir() -> Path:
+    d = PRODUCTION_SAMPLES_DIR if _on_railway() else LOCAL_SAMPLES_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def _safe_user_id(user_id: Optional[str]) -> str:
@@ -123,51 +106,28 @@ def generate_audio(
     script: str,
     output_dir: Optional[str] = None,
     user_id: str = "local",
+    voice_name: Optional[str] = None,
 ) -> str:
     if not script or not script.strip():
         raise ValueError("Script is empty.")
 
-    api_key = os.getenv("ELEVENLABS_API_KEY")
-    voice_id = os.getenv("ELEVENLABS_VOICE_ID")
-    if not api_key:
-        raise EnvironmentError("ELEVENLABS_API_KEY not found in environment.")
-    if not voice_id:
-        raise EnvironmentError("ELEVENLABS_VOICE_ID not found in environment.")
+    voice = voice_name or os.getenv("GEMINI_VOICE_NAME", DEFAULT_VOICE)
+    pcm_bytes = _call_gemini_tts(script, voice)
 
-    chunks = _chunk_script(script, max_chars=4500)
-    url = ELEVENLABS_TTS_URL.format(voice_id=voice_id)
-    headers = {
-        "Accept": "audio/mpeg",
-        "Content-Type": "application/json",
-        "xi-api-key": api_key,
-    }
+    out_path = Path(output_dir).expanduser() if output_dir else _audio_dir()
+    out_path.mkdir(parents=True, exist_ok=True)
 
-    output_path = _resolve_output_directory(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-    safe_user_id = _safe_user_id(user_id)
-    filename = f"briefing_{safe_user_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp3"
-    file_path = output_path / filename
-
-    ffmpeg_path = _ensure_ffmpeg()
-    with tempfile.TemporaryDirectory(prefix="audio_briefing_chunks_") as temp_dir:
-        chunk_paths: List[Path] = []
-
-        for idx, chunk in enumerate(chunks, start=1):
-            payload = {
-                "text": chunk,
-                "model_id": "eleven_turbo_v2_5",
-            }
-
-            try:
-                response = requests.post(url, headers=headers, json=payload, timeout=90)
-                response.raise_for_status()
-            except requests.RequestException as exc:
-                raise RuntimeError(f"ElevenLabs TTS failed on chunk {idx}: {exc}") from exc
-
-            chunk_file = Path(temp_dir) / f"chunk_{idx:04d}.mp3"
-            chunk_file.write_bytes(response.content)
-            chunk_paths.append(chunk_file)
-
-        _merge_mp3_chunks(chunk_paths, file_path, ffmpeg_path)
-
+    safe_uid = _safe_user_id(user_id)
+    filename = f"briefing_{safe_uid}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp3"
+    file_path = out_path / filename
+    _pcm_to_mp3(pcm_bytes, file_path)
     return str(file_path)
+
+
+def get_voice_sample(voice_name: str) -> str:
+    """Return path to a pre-generated sample MP3. Generates on first call if missing."""
+    sample_path = _samples_dir() / f"sample_{voice_name.lower()}.mp3"
+    if not sample_path.exists():
+        pcm_bytes = _call_gemini_tts(SAMPLE_TEXT, voice_name)
+        _pcm_to_mp3(pcm_bytes, sample_path)
+    return str(sample_path)

@@ -27,7 +27,7 @@ from database import create_user, get_user, update_user
 from player import PUBLIC_PLAYER_BASE_URL, start_player_server
 from scheduler import start_scheduler
 from scriptwriter import generate_script, generate_script_segmented
-from tts import generate_audio
+from tts import generate_audio, get_voice_sample, AVAILABLE_VOICES, DEFAULT_VOICE
 
 LOGGER = logging.getLogger(__name__)
 BASE_DIR = Path("~/ClaudeWorkspace/audio-briefing").expanduser()
@@ -36,7 +36,7 @@ ALL_SOURCES = list(RSS_FEEDS.keys())
 VALID_DURATIONS = {5, 10, 15, 20, 30}
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
-TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU, RECENCY = range(7)
+TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU, RECENCY, VOICE = range(8)
 
 WELCOME_PROMPT = (
     "Hey! I'm your personal news briefer. Let's get you set up. First — what topics "
@@ -84,6 +84,7 @@ SETTINGS_FIELD_BY_OPTION = {
     "3": ("duration_minutes", DURATION),
     "4": ("delivery_time", DELIVERY_TIME),
     "5": ("recency_hours", RECENCY),
+    "6": ("voice_name", VOICE),
 }
 
 
@@ -130,7 +131,15 @@ def _extract_topics_with_haiku(raw_input: str) -> List[str]:
 
 def _settings_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [["Topics", "Sources"], ["Duration", "Delivery time"], ["Freshness"]],
+        [["Topics", "Sources"], ["Duration", "Delivery time"], ["Freshness", "Voice"]],
+        one_time_keyboard=True,
+        resize_keyboard=True,
+    )
+
+
+def _voice_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [["Charon", "Fenrir", "Kore"]],
         one_time_keyboard=True,
         resize_keyboard=True,
     )
@@ -312,6 +321,7 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     delivery = str(user.get("delivery_time") or "not set")
     recency = _parse_recency_from_db(user.get("recency_hours"))
     recency_label = "1 hour" if recency == 1 else f"{recency} hours"
+    voice = str(user.get("voice_name") or DEFAULT_VOICE)
 
     summary = (
         "Your current settings:\n\n"
@@ -319,7 +329,8 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         f"Sources: {sources}\n"
         f"Duration: {duration} min\n"
         f"Delivery time: {delivery} (Riga timezone)\n"
-        f"Freshness: last {recency_label}\n\n"
+        f"Freshness: last {recency_label}\n"
+        f"Voice: {voice}\n\n"
         "What would you like to update?"
     )
     await update.message.reply_text(summary, reply_markup=_settings_keyboard())
@@ -334,6 +345,7 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "duration": ("3", DURATION),
         "delivery time": ("4", DELIVERY_TIME),
         "freshness": ("5", RECENCY),
+        "voice": ("6", VOICE),
     }
     # Support both button text and legacy number input
     matched = choice_map.get(choice)
@@ -356,6 +368,7 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
         DURATION: "duration_minutes",
         DELIVERY_TIME: "delivery_time",
         RECENCY: "recency_hours",
+        VOICE: "voice_name",
     }
     field = field_key_map[next_state]
 
@@ -368,6 +381,24 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
             reply_markup=ReplyKeyboardRemove(),
         )
         return ConversationHandler.END
+
+    if next_state == VOICE:
+        context.user_data["settings_field"] = "voice_name"
+        current_voice = str(user.get("voice_name") or DEFAULT_VOICE)
+        await update.message.reply_text(
+            f"Current voice: {current_voice}.\n\nHere's how each option sounds — tap one to select it:",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        for voice in AVAILABLE_VOICES:
+            sample_path = await asyncio.to_thread(get_voice_sample, voice)
+            with open(sample_path, "rb") as f:
+                await context.bot.send_voice(
+                    chat_id=update.effective_chat.id,
+                    voice=f,
+                    caption=voice,
+                )
+        await update.message.reply_text("Choose your voice:", reply_markup=_voice_keyboard())
+        return VOICE
 
     context.user_data["settings_field"] = field
     reply_markup = _recency_keyboard() if next_state == RECENCY else ReplyKeyboardRemove()
@@ -542,6 +573,19 @@ async def recency_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     return ConversationHandler.END
 
 
+async def voice_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    voice = (update.message.text or "").strip()
+    if voice not in AVAILABLE_VOICES:
+        await update.message.reply_text(
+            "Please tap one of the voice buttons.",
+            reply_markup=_voice_keyboard(),
+        )
+        return VOICE
+    return await _finish_single_setting_update(
+        update, context, "voice_name", voice, voice, "Voice"
+    )
+
+
 async def email_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     email = (update.message.text or "").strip()
     if not EMAIL_REGEX.match(email):
@@ -639,7 +683,8 @@ async def _run_brief(
                 stories, duration,
                 greeting=greeting, topics=topics, recency_hours=recency_hours,
             )
-        audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id)
+        voice_name = str(user.get("voice_name") or DEFAULT_VOICE)
+        audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id, voice_name=voice_name)
     except Exception:
         LOGGER.exception("Brief generation failed for user %s", user_id)
         await update.message.reply_text(
@@ -755,6 +800,7 @@ def main() -> None:
             ],
             EMAIL: [MessageHandler(filters.TEXT & ~filters.COMMAND, email_step)],
             RECENCY: [MessageHandler(filters.TEXT & ~filters.COMMAND, recency_step)],
+            VOICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, voice_step)],
         },
         fallbacks=[CommandHandler("cancel", cancel_command)],
         allow_reentry=True,

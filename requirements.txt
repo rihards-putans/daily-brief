@@ -2,6 +2,7 @@ anthropic
 APScheduler
 feedparser
 flask
+google-genai
 python-dotenv
 python-telegram-bot>=20.0
 requests

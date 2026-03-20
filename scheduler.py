@@ -14,7 +14,7 @@ from aggregator import RSS_FEEDS, aggregate_stories, aggregate_stories_per_topic
 from database import list_users, reset_daily_brief_count
 from player import PUBLIC_PLAYER_BASE_URL
 from scriptwriter import generate_script, generate_script_segmented
-from tts import generate_audio
+from tts import generate_audio, DEFAULT_VOICE
 
 LOGGER = logging.getLogger(__name__)
 BASE_DIR = Path("~/ClaudeWorkspace/audio-briefing").expanduser()
@@ -109,7 +109,8 @@ async def _generate_brief_audio_for_user(user: Dict[str, object]) -> Tuple[str, 
             generate_script, stories, duration,
             greeting=greeting, topics=topics, recency_hours=recency_hours,
         )
-    audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id)
+    voice_name = str(user.get("voice_name") or DEFAULT_VOICE)
+    audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id, voice_name=voice_name)
     return audio_path, duration
 
 
