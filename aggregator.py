@@ -4,7 +4,6 @@ import logging
 import math
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
@@ -99,8 +98,11 @@ _GOOGLE_NEWS_RSS = "https://news.google.com/rss/search?q={query}&hl=en&gl=US&cei
 _HAIKU_FILTER_SYSTEM = (
     "You are a ruthless news editor scoring story relevance. Return JSON only, no other text."
 )
+
+# Used as fallback when batch scoring fails
 _HAIKU_FILTER_PROMPT = """\
 Topic: {topic}
+Source: {source}
 Story title: {title}
 Story summary: {summary}
 
@@ -120,6 +122,26 @@ Scoring guide:
 - 0: No meaningful relevance
 
 Set is_core_topic to true only if relevance_score >= 7."""
+
+# Primary: score all stories for a topic in one comparative call
+_HAIKU_BATCH_PROMPT = """\
+Topic: {topic}
+Score each of these {n} stories for relevance to the topic.
+You can see all stories at once — use that to score them comparatively.
+
+Return a JSON array in the same order as the input, each item:
+{{"index": 0, "relevance_score": 8, "is_core_topic": true, "reason": "one sentence"}}
+
+Scoring guide:
+- 8-10: Topic is the primary subject
+- 5-7: Topic is significant but not primary
+- 1-4: Topic mentioned incidentally
+- 0: No meaningful relevance
+
+Set is_core_topic = true only if relevance_score >= 7.
+
+Stories:
+{stories}"""
 
 _anthropic_client: Optional[Anthropic] = None
 
@@ -144,6 +166,21 @@ def _normalize_title(title: str) -> str:
     title = _clean_text(title).lower()
     title = re.sub(r"[^a-z0-9\s]", "", title)
     return re.sub(r"\s+", " ", title).strip()
+
+
+def age_label(published_dt: datetime) -> str:
+    """Human-readable age string for use in spoken scripts and prompts."""
+    if published_dt.tzinfo is None:
+        published_dt = published_dt.replace(tzinfo=timezone.utc)
+    delta = datetime.now(timezone.utc) - published_dt
+    total_seconds = int(delta.total_seconds())
+    if total_seconds < 3600:
+        mins = max(1, total_seconds // 60)
+        return f"{mins} minute{'s' if mins != 1 else ''} ago"
+    if total_seconds < 86400:
+        hrs = total_seconds // 3600
+        return f"{hrs} hour{'s' if hrs != 1 else ''} ago"
+    return "yesterday"
 
 
 def _is_duplicate(title: str, existing_titles: List[str], threshold: float = DEDUP_THRESHOLD) -> bool:
@@ -216,8 +253,10 @@ def get_source_tier(source_name: str) -> float:
 # ─── Haiku relevance pre-filter ───────────────────────────────────────────────
 
 def _score_story_haiku(story: Dict, topic: str) -> Dict:
-    """Single Haiku API call to score one story's relevance. Used by ThreadPoolExecutor."""
+    """Single Haiku API call to score one story's relevance. Used as batch fallback."""
     client = _get_anthropic_client()
+    source_val = story.get("source", "")
+    source_name = source_val if isinstance(source_val, str) else source_val.get("title", "")
     try:
         response = client.messages.create(
             model="claude-haiku-4-5-20251001",
@@ -227,8 +266,9 @@ def _score_story_haiku(story: Dict, topic: str) -> Dict:
                 "role": "user",
                 "content": _HAIKU_FILTER_PROMPT.format(
                     topic=topic,
+                    source=source_name,
                     title=story.get("title", ""),
-                    summary=story.get("description", story.get("summary", ""))[:300],
+                    summary=story.get("description", story.get("summary", ""))[:500],
                 ),
             }],
         )
@@ -250,33 +290,70 @@ def _score_story_haiku(story: Dict, topic: str) -> Dict:
 
 def haiku_relevance_filter(stories: List[Dict], topic: str, threshold: int = 6) -> List[Dict]:
     """
-    Score each story's relevance to the topic via claude-haiku-4-5.
-    Runs concurrently via ThreadPoolExecutor.
+    Score all stories for a topic in a single comparative Haiku API call.
+    Falls back to individual scoring per-story if batch parse fails.
     Returns only stories with relevance_score >= threshold.
     """
     if not stories:
         return []
 
-    scored: List[Optional[Dict]] = [None] * len(stories)
-    with ThreadPoolExecutor(max_workers=min(len(stories), 4)) as executor:
-        future_to_idx = {
-            executor.submit(_score_story_haiku, story, topic): i
-            for i, story in enumerate(stories)
-        }
-        for future in as_completed(future_to_idx):
-            idx = future_to_idx[future]
-            try:
-                scored[idx] = future.result()
-            except Exception as exc:
-                LOGGER.warning("Haiku future failed at index %d: %s", idx, exc)
-                story = stories[idx]
-                story["haiku_relevance_score"] = 5
-                scored[idx] = story
+    # Build story list for batch prompt
+    story_lines = []
+    for i, s in enumerate(stories):
+        source_val = s.get("source", "")
+        source_name = source_val if isinstance(source_val, str) else source_val.get("title", "")
+        title = s.get("title", "")
+        summary = s.get("description", s.get("summary", ""))[:500]
+        story_lines.append(f"{i}. [{source_name}] {title}: {summary}")
 
-    results = [s for s in scored if s is not None and s.get("haiku_relevance_score", 0) >= threshold]
+    prompt = _HAIKU_BATCH_PROMPT.format(
+        topic=topic,
+        n=len(stories),
+        stories="\n".join(story_lines),
+    )
+
+    client = _get_anthropic_client()
+    batch_ok = False
+    try:
+        response = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=max(500, len(stories) * 80),
+            system=_HAIKU_FILTER_SYSTEM,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        text = response.content[0].text.strip()
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text).strip()
+        scores = json.loads(text)
+
+        for item in scores:
+            idx = int(item["index"])
+            if 0 <= idx < len(stories):
+                stories[idx]["haiku_relevance_score"] = int(item["relevance_score"])
+                stories[idx]["haiku_reason"] = item.get("reason", "")
+
+        # Any story the batch didn't score gets fail-open
+        for story in stories:
+            if "haiku_relevance_score" not in story:
+                story["haiku_relevance_score"] = 7
+                story["haiku_reason"] = ""
+
+        batch_ok = True
+
+    except Exception as exc:
+        LOGGER.warning(
+            "Haiku batch scoring failed for topic '%s': %s — falling back to individual scoring.",
+            topic, exc,
+        )
+
+    if not batch_ok:
+        for story in stories:
+            _score_story_haiku(story, topic)
+
+    results = [s for s in stories if s.get("haiku_relevance_score", 0) >= threshold]
     LOGGER.info(
-        "Haiku filter '%s': %d/%d stories kept (threshold=%d).",
-        topic, len(results), len(stories), threshold,
+        "Haiku filter '%s': %d/%d stories kept (threshold=%d, batch=%s).",
+        topic, len(results), len(stories), threshold, batch_ok,
     )
     return results
 
@@ -476,6 +553,7 @@ def _fetch_google_news_topic(
     max_stories: int,
     kept_titles: List[str],
     timeout_seconds: int,
+    recency_hours: int = 24,
 ) -> List[Dict]:
     """Fetch Google News RSS for a specific topic keyword."""
     url = _GOOGLE_NEWS_RSS.format(query=quote_plus(topic))
@@ -488,8 +566,7 @@ def _fetch_google_news_topic(
         return []
 
     parsed = feedparser.parse(response.content)
-    # Google News doesn't embed timestamps we can reliably filter by — take the top N directly
-    entries = list(parsed.entries)
+    entries = _filter_recent_entries(list(parsed.entries), f"Google News ({topic})", recency_hours)
 
     stories: List[Dict] = []
     for entry in entries[:max_stories * 2]:  # fetch extra to account for dedup losses
@@ -548,6 +625,7 @@ def aggregate_stories_per_topic(
     for topic in topics:
         raw = _fetch_google_news_topic(
             topic, max_stories=15, kept_titles=[], timeout_seconds=timeout_seconds,
+            recency_hours=recency_hours,
         )
         filtered = haiku_relevance_filter(raw, topic)
 
@@ -559,10 +637,11 @@ def aggregate_stories_per_topic(
             )
             raw_extended = _fetch_google_news_topic(
                 topic, max_stories=30, kept_titles=[], timeout_seconds=timeout_seconds,
+                recency_hours=recency_hours,
             )
             filtered = haiku_relevance_filter(raw_extended, topic)
 
-        topic_buckets[topic] = score_and_rank(filtered, topic, recency_half_life_hours=half_life)[:6]
+        topic_buckets[topic] = score_and_rank(filtered, topic, recency_half_life_hours=half_life)[:10]
 
     # Step 2: Curated feeds → route each story into the best-matching topic bucket
     selected_sources = sources if sources is not None else list(RSS_FEEDS.keys())
@@ -620,7 +699,7 @@ def aggregate_stories(
         per_topic = max(3, stories_per_source)
         for topic in topics:
             topic_stories = _fetch_google_news_topic(
-                topic, per_topic, kept_titles, timeout_seconds
+                topic, per_topic, kept_titles, timeout_seconds, recency_hours
             )
             stories.extend(topic_stories)
 
@@ -641,3 +720,47 @@ def aggregate_stories(
 
     LOGGER.info("Aggregator total: %d stories.", len(stories))
     return stories
+
+
+def fetch_latest_for_breaking(topic: str, recency_minutes: int = 35) -> list:
+    """
+    Lightweight fetch for breaking alert checks. No Haiku pre-filter.
+    Returns up to 5 recent stories for the topic.
+    Each story dict: {title, url, source, published (datetime UTC-aware), summary}
+    """
+    url = _GOOGLE_NEWS_RSS.format(query=quote_plus(topic))
+    try:
+        feed = feedparser.parse(url, request_headers=_DEFAULT_HEADERS)
+    except Exception:
+        LOGGER.warning("fetch_latest_for_breaking: feedparser failed for topic=%s", topic)
+        return []
+
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=recency_minutes)
+    results = []
+    for entry in feed.entries[:15]:
+        published = _entry_published_datetime(entry)
+        if not published:
+            continue
+        pub_utc = published if published.tzinfo else published.replace(tzinfo=timezone.utc)
+        if pub_utc < cutoff:
+            continue
+        source_obj = getattr(entry, "source", None)
+        source = (
+            source_obj.get("title") if isinstance(source_obj, dict)
+            else getattr(source_obj, "title", None)
+        ) or "Unknown"
+        title = _clean_text(getattr(entry, "title", "") or "")
+        summary = _clean_text(getattr(entry, "summary", "") or "")[:400]
+        link = getattr(entry, "link", "") or ""
+        if not title:
+            continue
+        results.append({
+            "title": title,
+            "url": link,
+            "source": source,
+            "published": pub_utc,
+            "summary": summary,
+        })
+        if len(results) >= 5:
+            break
+    return results

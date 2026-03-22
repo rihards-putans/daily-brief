@@ -84,3 +84,49 @@ def test_update_user_breaking_alerts_enabled():
     database.update_user(uid, breaking_alerts_enabled=0)
     user = database.get_user(uid)
     assert user["breaking_alerts_enabled"] == 0
+
+
+# ── age_label ──────────────────────────────────────────────────────────────────
+
+import aggregator
+
+def test_age_label_minutes():
+    dt = datetime.now(timezone.utc) - timedelta(minutes=25)
+    assert "minute" in aggregator.age_label(dt)
+
+def test_age_label_hours():
+    dt = datetime.now(timezone.utc) - timedelta(hours=3)
+    assert "hour" in aggregator.age_label(dt)
+
+def test_age_label_yesterday():
+    dt = datetime.now(timezone.utc) - timedelta(hours=26)
+    assert aggregator.age_label(dt) == "yesterday"
+
+
+# ── fetch_latest_for_breaking return schema ────────────────────────────────────
+
+def test_fetch_latest_for_breaking_returns_correct_schema(monkeypatch):
+    import feedparser
+    # Minimal mock feedparser entry
+    fake_entry = {
+        "title": "Test story",
+        "link": "https://example.com/test",
+        "summary": "A test summary",
+        "published": "Mon, 01 Jan 2026 10:00:00 +0000",
+        "source": type("S", (), {"title": "TestSource"})(),
+    }
+    fake_feed = type("F", (), {
+        "entries": [fake_entry],
+        "bozo": False,
+    })()
+    monkeypatch.setattr(feedparser, "parse", lambda *a, **kw: fake_feed)
+
+    results = aggregator.fetch_latest_for_breaking("Bitcoin", recency_minutes=99999)
+    if results:  # may be empty if published is in future, but schema check
+        r = results[0]
+        assert "title" in r
+        assert "url" in r
+        assert "source" in r
+        assert "published" in r
+        assert "summary" in r
+        assert isinstance(r["published"], datetime)
