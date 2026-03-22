@@ -1,5 +1,6 @@
+import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -38,6 +39,15 @@ def _ensure_user_columns(conn: sqlite3.Connection) -> None:
     if "voice_name" not in columns:
         conn.execute("ALTER TABLE users ADD COLUMN voice_name TEXT DEFAULT 'Charon'")
 
+    if "breaking_alerts_enabled" not in columns:
+        conn.execute("ALTER TABLE users ADD COLUMN breaking_alerts_enabled INTEGER DEFAULT 1")
+
+    if "breaking_alert_count" not in columns:
+        conn.execute("ALTER TABLE users ADD COLUMN breaking_alert_count INTEGER DEFAULT 0")
+
+    if "seen_story_ids" not in columns:
+        conn.execute("ALTER TABLE users ADD COLUMN seen_story_ids TEXT DEFAULT '[]'")
+
     conn.execute(
         """
         UPDATE users
@@ -64,7 +74,10 @@ def init_db() -> None:
                 daily_brief_count INTEGER DEFAULT 0,
                 last_brief_date TEXT,
                 recency_hours INTEGER DEFAULT 24,
-                voice_name TEXT DEFAULT 'Charon'
+                voice_name TEXT DEFAULT 'Charon',
+                breaking_alerts_enabled INTEGER DEFAULT 1,
+                breaking_alert_count INTEGER DEFAULT 0,
+                seen_story_ids TEXT DEFAULT '[]'
             )
             """
         )
@@ -82,6 +95,7 @@ def create_user(
     email: Optional[str] = None,
     recency_hours: int = 24,
     voice_name: str = "Charon",
+    breaking_alerts_enabled: int = 1,
 ) -> None:
     init_db()
     created_at = datetime.now(timezone.utc).isoformat()
@@ -90,8 +104,9 @@ def create_user(
             """
             INSERT INTO users (
                 user_id, username, topics, sources, duration_minutes, delivery_time, email, created_at,
-                daily_brief_count, last_brief_date, recency_hours, voice_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                daily_brief_count, last_brief_date, recency_hours, voice_name,
+                breaking_alerts_enabled, breaking_alert_count, seen_story_ids
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 str(user_id),
@@ -106,6 +121,9 @@ def create_user(
                 None,
                 int(recency_hours),
                 voice_name,
+                int(breaking_alerts_enabled),
+                0,
+                "[]",
             ),
         )
         conn.commit()
@@ -124,16 +142,10 @@ def get_user(user_id: str) -> Optional[Dict[str, Any]]:
 def update_user(user_id: str, **fields: Any) -> bool:
     init_db()
     allowed = {
-        "username",
-        "topics",
-        "sources",
-        "duration_minutes",
-        "delivery_time",
-        "email",
-        "daily_brief_count",
-        "last_brief_date",
-        "recency_hours",
-        "voice_name",
+        "username", "topics", "sources", "duration_minutes", "delivery_time",
+        "email", "daily_brief_count", "last_brief_date", "recency_hours",
+        "voice_name", "breaking_alerts_enabled", "breaking_alert_count",
+        "seen_story_ids",
     }
     updates: Dict[str, Any] = {}
 
@@ -172,9 +184,54 @@ def list_users() -> List[Dict[str, Any]]:
 def reset_daily_brief_count() -> int:
     init_db()
     with _connect() as conn:
-        cursor = conn.execute("UPDATE users SET daily_brief_count = 0")
+        cursor = conn.execute(
+            "UPDATE users SET daily_brief_count = 0, breaking_alert_count = 0"
+        )
         conn.commit()
         return cursor.rowcount if cursor.rowcount >= 0 else 0
+
+
+def get_seen_story_ids(user_id: str) -> list:
+    """Return non-expired seen story entries for user. Prunes >48h entries on read."""
+    init_db()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT seen_story_ids FROM users WHERE user_id = ?", (str(user_id),)
+        ).fetchone()
+    if not row:
+        return []
+    try:
+        entries = json.loads(row["seen_story_ids"] or "[]")
+    except (json.JSONDecodeError, TypeError):
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
+    # datetime.fromisoformat preserves tz info from the +00:00 suffix (Python 3.11+)
+    # Do NOT call .replace(tzinfo=...) on an already-aware datetime — raises TypeError
+    pruned = []
+    for e in entries:
+        try:
+            ts = datetime.fromisoformat(e["ts"])
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if ts > cutoff:
+                pruned.append(e)
+        except (ValueError, KeyError):
+            continue
+    return pruned
+
+
+def add_seen_story_ids(user_id: str, new_entries: list) -> None:
+    """Append new entries to seen_story_ids, prune >48h, enforce 200-entry cap, write back."""
+    existing = get_seen_story_ids(user_id)  # already pruned
+    combined = existing + new_entries
+    if len(combined) > 200:
+        combined = combined[-200:]  # keep most recent
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE users SET seen_story_ids = ? WHERE user_id = ?",
+            (json.dumps(combined), str(user_id)),
+        )
+        conn.commit()
 
 
 init_db()
