@@ -36,7 +36,7 @@ ALL_SOURCES = list(RSS_FEEDS.keys())
 VALID_DURATIONS = {5, 10, 15, 20, 30}
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
-TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU, RECENCY, VOICE = range(8)
+TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU, RECENCY, VOICE, BREAKING_ALERTS = range(9)
 
 WELCOME_PROMPT = (
     "What do you want briefed on? Type any topics — crypto, AI, geopolitics, football, whatever."
@@ -77,6 +77,7 @@ SETTINGS_FIELD_BY_OPTION = {
     "4": ("delivery_time", DELIVERY_TIME),
     "5": ("recency_hours", RECENCY),
     "6": ("voice_name", VOICE),
+    "7": ("breaking_alerts_enabled", BREAKING_ALERTS),
 }
 
 
@@ -123,7 +124,7 @@ def _extract_topics_with_haiku(raw_input: str) -> List[str]:
 
 def _settings_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [["Topics", "Sources"], ["Duration", "Delivery time"], ["Freshness", "Voice"]],
+        [["Topics", "Sources"], ["Duration", "Delivery time"], ["Freshness", "Voice"], ["Breaking alerts"]],
         one_time_keyboard=True,
         resize_keyboard=True,
     )
@@ -348,6 +349,7 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
         "delivery time": ("4", DELIVERY_TIME),
         "freshness": ("5", RECENCY),
         "voice": ("6", VOICE),
+        "breaking alerts": ("7", BREAKING_ALERTS),
     }
     # Support both button text and legacy number input
     matched = choice_map.get(choice)
@@ -371,6 +373,7 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
         DELIVERY_TIME: "delivery_time",
         RECENCY: "recency_hours",
         VOICE: "voice_name",
+        BREAKING_ALERTS: "breaking_alerts_enabled",
     }
     field = field_key_map[next_state]
 
@@ -411,6 +414,18 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
             )
         await update.message.reply_text("Which voice do you prefer?", reply_markup=_voice_keyboard())
         return VOICE
+
+    if next_state == BREAKING_ALERTS:
+        context.user_data["settings_field"] = "breaking_alerts_enabled"
+        current = user.get("breaking_alerts_enabled", 1)
+        status = "ON ✅" if current else "OFF ❌"
+        await update.message.reply_text(
+            f"Breaking alerts are currently {status}.\n\n"
+            "When ON: you get a 2-minute audio alert within 30 minutes when major news breaks on your topics.\n"
+            "Reply 'on' or 'off'.",
+            reply_markup=ReplyKeyboardMarkup([["on", "off"]], one_time_keyboard=True, resize_keyboard=True),
+        )
+        return BREAKING_ALERTS
 
     context.user_data["settings_field"] = field
     if next_state == RECENCY:
@@ -890,6 +905,36 @@ async def _run_brief(
         )
 
 
+async def settings_breaking_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Toggle breaking alerts on/off."""
+    user_id = str(update.effective_user.id)
+    text = (update.message.text or "").strip().lower()
+
+    if text in ("on", "enable", "yes", "1"):
+        update_user(user_id, breaking_alerts_enabled=1)
+        await update.message.reply_text(
+            "Breaking alerts ON ✅ — you'll get an alert within 30 minutes when something major breaks on your topics.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return ConversationHandler.END
+    elif text in ("off", "disable", "no", "0"):
+        update_user(user_id, breaking_alerts_enabled=0)
+        await update.message.reply_text(
+            "Breaking alerts OFF — you'll only receive your scheduled brief.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return ConversationHandler.END
+    else:
+        user = get_user(user_id)
+        current = user.get("breaking_alerts_enabled", 1) if user else 1
+        status = "ON" if current else "OFF"
+        await update.message.reply_text(
+            f"Breaking alerts are currently {status}. Reply 'on' or 'off'.",
+            reply_markup=ReplyKeyboardMarkup([["on", "off"]], one_time_keyboard=True, resize_keyboard=True),
+        )
+        return BREAKING_ALERTS
+
+
 async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = str(update.effective_user.id)
     user = get_user(user_id)
@@ -981,6 +1026,7 @@ def main() -> None:
             ],
             RECENCY: [MessageHandler(filters.TEXT & ~filters.COMMAND, recency_step)],
             VOICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, voice_step)],
+            BREAKING_ALERTS: [MessageHandler(filters.TEXT & ~filters.COMMAND, settings_breaking_alerts)],
         },
         fallbacks=[CommandHandler("cancel", cancel_command)],
         allow_reentry=True,

@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from anthropic import Anthropic as _Anthropic
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from dotenv import load_dotenv
 from telegram.ext import Application
 
@@ -21,6 +23,210 @@ BASE_DIR = Path("~/ClaudeWorkspace/audio-briefing").expanduser()
 RIGA_TZ = ZoneInfo("Europe/Riga")
 ALL_SOURCES = list(RSS_FEEDS.keys())
 SCHEDULER_KEY = "_daily_brief_scheduler"
+
+_haiku_client_instance = None
+
+
+def _get_haiku_client():
+    global _haiku_client_instance
+    if _haiku_client_instance is None:
+        _haiku_client_instance = _Anthropic()
+    return _haiku_client_instance
+
+
+_SIGNIFICANCE_PROMPT = """\
+Rate the significance of this news story for someone tracking {topic}.
+Story: {headline}
+Source: {source}
+
+Respond with a single integer 1-10:
+10 = Market crash, geopolitical crisis, major product launch (Apple, OpenAI), regulatory crackdown
+7-9 = Major price move >5%, significant funding round, notable policy change
+4-6 = Routine update, minor price move, analysis piece
+1-3 = Background, opinion, tangentially related
+
+Integer only. No explanation."""
+
+
+def score_story_significance(topic: str, headline: str, source: str) -> int:
+    """Score 1-10 how significant this story is for the topic. Uses Haiku."""
+    try:
+        client = _get_haiku_client()
+        resp = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=5,
+            messages=[{"role": "user", "content": _SIGNIFICANCE_PROMPT.format(
+                topic=topic, headline=headline, source=source
+            )}],
+        )
+        text = resp.content[0].text.strip()
+        score = int("".join(c for c in text if c.isdigit())[:2])
+        return min(max(score, 1), 10)
+    except Exception:
+        LOGGER.warning("Significance scoring failed for '%s' — defaulting to 0.", headline)
+        return 0
+
+
+_ALERT_SCRIPT_PROMPT = """\
+You are writing a 2-minute breaking alert for a personalised news app.
+
+Topic: {topic}
+Stories (most significant first):
+{story_list}
+
+Rules:
+- Open with: "Breaking alert — {topic}."
+- Lead with the most significant development
+- Cite source and age for every claim: "[source], [age] ago..."
+- No background context — only new developments
+- End with: "This is developing. More in your scheduled brief."
+- Target: 280 words exactly
+
+Output only the spoken text."""
+
+
+def _generate_alert_script(topic: str, stories: list) -> str:
+    from aggregator import age_label
+    client = _get_haiku_client()
+    story_lines = []
+    for s in stories:
+        pub = s.get("published")
+        if pub:
+            from scriptwriter import _story_published_dt
+            pub_dt = _story_published_dt(s)
+            age = age_label(pub_dt) if pub_dt else "recently"
+        else:
+            age = "recently"
+        story_lines.append(
+            f"- [{s.get('source', 'Unknown')}, {age}] {s.get('title', '')}: {s.get('summary', '')[:200]}"
+        )
+    story_list = "\n".join(story_lines)
+    prompt = _ALERT_SCRIPT_PROMPT.format(topic=topic, story_list=story_list)
+    resp = client.messages.create(
+        model="claude-haiku-4-5-20251001",
+        max_tokens=600,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    return resp.content[0].text.strip()
+
+
+BREAKING_ALERT_SIGNIFICANCE_THRESHOLD = 8
+BREAKING_ALERTS_MAX_PER_DAY = 2
+
+
+async def check_breaking_news_all_users(application: Application) -> None:
+    """Check for breaking stories for all active users. Runs every 30 minutes."""
+    from aggregator import fetch_latest_for_breaking, _normalize_title
+    from database import get_seen_story_ids, add_seen_story_ids, update_user
+
+    try:
+        all_users = await asyncio.to_thread(list_users)
+    except Exception:
+        LOGGER.exception("Breaking news check: failed to fetch users.")
+        return
+
+    active_users = [
+        u for u in all_users
+        if u.get("topics")
+        and u.get("breaking_alerts_enabled", 1)
+        and (u.get("breaking_alert_count") or 0) < BREAKING_ALERTS_MAX_PER_DAY
+    ]
+
+    if not active_users:
+        return
+
+    LOGGER.info("Breaking news check: %d active user(s).", len(active_users))
+
+    for user in active_users:
+        user_id = str(user.get("user_id") or "")
+        if not user_id:
+            continue
+
+        topics = _parse_topics_from_db(user.get("topics")) or []
+        alerts_sent = 0
+        current_count = user.get("breaking_alert_count") or 0
+        seen = await asyncio.to_thread(get_seen_story_ids, user_id)
+        seen_norms = {e["norm"] for e in seen}
+        seen_urls = {e["url"] for e in seen}
+        now_ts = datetime.now(timezone.utc).isoformat()
+
+        for topic in topics:
+            if alerts_sent >= BREAKING_ALERTS_MAX_PER_DAY:
+                break
+            remaining_alerts = BREAKING_ALERTS_MAX_PER_DAY - current_count - alerts_sent
+            if remaining_alerts <= 0:
+                break
+
+            try:
+                stories = await asyncio.to_thread(
+                    fetch_latest_for_breaking, topic, recency_minutes=35
+                )
+            except Exception:
+                LOGGER.warning("Breaking fetch failed for user=%s topic=%s", user_id, topic)
+                continue
+
+            # Filter out already-seen stories
+            new_stories = []
+            for s in stories:
+                norm = _normalize_title(s.get("title", ""))[:60].replace(" ", "-")
+                url = s.get("url", "")
+                if norm in seen_norms or url in seen_urls:
+                    continue
+                new_stories.append(s)
+
+            if not new_stories:
+                continue
+
+            # Score significance
+            significant = []
+            for s in new_stories:
+                score = await asyncio.to_thread(
+                    score_story_significance, topic, s.get("title", ""), s.get("source", "")
+                )
+                if score >= BREAKING_ALERT_SIGNIFICANCE_THRESHOLD:
+                    significant.append(s)
+
+            if not significant:
+                continue
+
+            # Generate and send alert
+            try:
+                chat_id = int(user_id) if user_id.isdigit() else user_id
+                alert_script = await asyncio.to_thread(_generate_alert_script, topic, significant[:3])
+                voice_name = str(user.get("voice_name") or DEFAULT_VOICE)
+                alert_audio_path = await asyncio.to_thread(
+                    generate_audio, alert_script, user_id=user_id + "_alert", voice_name=voice_name
+                )
+                with open(alert_audio_path, "rb") as af:
+                    await application.bot.send_voice(
+                        chat_id=chat_id,
+                        voice=af,
+                        caption=f"⚡ Breaking — {topic}",
+                    )
+
+                # Increment count in DB immediately — use current_count, not stale user.get()
+                alerts_sent += 1
+                current_count += 1
+                await asyncio.to_thread(update_user, user_id, breaking_alert_count=current_count)
+
+                # Mark stories as seen
+                new_entries = [
+                    {
+                        "url": s.get("url", ""),
+                        "norm": _normalize_title(s.get("title", ""))[:60].replace(" ", "-"),
+                        "ts": now_ts,
+                    }
+                    for s in significant
+                ]
+                await asyncio.to_thread(add_seen_story_ids, user_id, new_entries)
+                seen_norms.update(e["norm"] for e in new_entries)
+                seen_urls.update(e["url"] for e in new_entries)
+
+                LOGGER.info(
+                    "Breaking alert sent: user=%s topic=%s stories=%d", user_id, topic, len(significant)
+                )
+            except Exception:
+                LOGGER.exception("Breaking alert failed for user=%s topic=%s", user_id, topic)
 
 
 def _parse_sources_from_db(value: Optional[str]) -> List[str]:
@@ -295,6 +501,16 @@ def start_scheduler(application: Application) -> None:
         coalesce=True,
         max_instances=1,
         misfire_grace_time=300,
+    )
+    scheduler.add_job(
+        check_breaking_news_all_users,
+        trigger=IntervalTrigger(minutes=30),
+        id="breaking_news_check",
+        args=[application],
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=120,
     )
     scheduler.start()
     application.bot_data[SCHEDULER_KEY] = scheduler

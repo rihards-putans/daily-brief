@@ -193,3 +193,26 @@ def test_format_source_card_flat_list():
     card = scriptwriter.format_source_card(None, flat_stories=stories)
     assert "BBC" in card
     assert "Story one" in card
+
+
+# ── breaking alert significance scoring ───────────────────────────────────────
+
+def test_score_story_significance_returns_int(monkeypatch):
+    """score_story_significance should return int 1-10."""
+    import scheduler
+
+    # Mock Anthropic to avoid real API call
+    class FakeContent:
+        text = "9"
+    class FakeResponse:
+        content = [FakeContent()]
+    class FakeMessages:
+        def create(self, **kw):
+            return FakeResponse()
+    class FakeClient:
+        messages = FakeMessages()
+
+    monkeypatch.setattr(scheduler, "_get_haiku_client", lambda: FakeClient())
+    score = scheduler.score_story_significance("Bitcoin", "BTC drops 20%", "Bloomberg")
+    assert isinstance(score, int)
+    assert 1 <= score <= 10
