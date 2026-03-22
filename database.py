@@ -1,8 +1,11 @@
 import json
+import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+LOGGER = logging.getLogger(__name__)
 
 _DATA_DIR = Path("/data") if Path("/data").exists() else Path("~/ClaudeWorkspace/audio-briefing").expanduser()
 DB_PATH = _DATA_DIR / "users.db"
@@ -227,11 +230,15 @@ def add_seen_story_ids(user_id: str, new_entries: list) -> None:
     if len(combined) > 200:
         combined = combined[-200:]  # keep most recent
     with _connect() as conn:
-        conn.execute(
+        cursor = conn.execute(
             "UPDATE users SET seen_story_ids = ? WHERE user_id = ?",
             (json.dumps(combined), str(user_id)),
         )
         conn.commit()
+    if cursor.rowcount == 0:
+        LOGGER.warning(
+            "add_seen_story_ids: no row found for user_id=%s — entries not written", user_id
+        )
 
 
 init_db()
