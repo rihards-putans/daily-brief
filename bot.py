@@ -853,10 +853,6 @@ async def _run_brief(
                 voice=audio_file,
                 caption=caption,
             )
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text=f"🎧 Listen with full controls: {_player_url(user_id)}",
-        )
         if source_card_text:
             await context.bot.send_message(
                 chat_id=update.effective_chat.id,
@@ -864,6 +860,10 @@ async def _run_brief(
                 parse_mode="Markdown",
                 disable_web_page_preview=True,
             )
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=f"🎧 Listen with full controls: {_player_url(user_id)}",
+        )
         if clip_audio_path:
             with open(clip_audio_path, "rb") as clip_file:
                 await context.bot.send_voice(
