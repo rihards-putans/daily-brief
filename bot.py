@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -22,8 +22,8 @@ from telegram.ext import (
     filters,
 )
 
-from aggregator import RSS_FEEDS, aggregate_stories, aggregate_stories_per_topic, allocate_duration, age_label
-from database import create_user, get_user, update_user
+from aggregator import RSS_FEEDS, aggregate_stories, aggregate_stories_per_topic, allocate_duration, age_label, _normalize_title
+from database import create_user, get_user, update_user, add_seen_story_ids
 from player import PUBLIC_PLAYER_BASE_URL, start_player_server
 from scheduler import start_scheduler
 from scriptwriter import generate_script, generate_script_segmented, format_source_card, generate_clip_script
@@ -855,6 +855,25 @@ async def _run_brief(
                     voice=clip_file,
                     caption="🎙 Your clip from today's brief — forward this to anyone:",
                 )
+        # Write used story IDs to seen_story_ids (prevents re-triggering breaking alerts)
+        try:
+            now_ts = datetime.now(timezone.utc).isoformat()
+            new_seen = []
+            if topic_buckets:
+                for bucket_stories in topic_buckets.values():
+                    for s in bucket_stories:
+                        url = s.get("url", s.get("link", ""))
+                        norm = _normalize_title(s.get("title", ""))[:60].replace(" ", "-")
+                        new_seen.append({"url": url, "norm": norm, "ts": now_ts})
+            elif stories:
+                for s in stories:
+                    url = s.get("url", s.get("link", ""))
+                    norm = _normalize_title(s.get("title", ""))[:60].replace(" ", "-")
+                    new_seen.append({"url": url, "norm": norm, "ts": now_ts})
+            if new_seen:
+                await asyncio.to_thread(add_seen_story_ids, user_id, new_seen)
+        except Exception:
+            LOGGER.warning("Failed to write seen_story_ids for user %s — non-fatal.", user_id)
     except Exception:
         LOGGER.exception("Failed sending audio for user %s", user_id)
         await update.message.reply_text(
