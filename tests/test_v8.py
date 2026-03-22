@@ -135,3 +135,61 @@ def test_fetch_latest_for_breaking_returns_correct_schema(monkeypatch):
     assert "published" in r
     assert "summary" in r
     assert isinstance(r["published"], datetime)
+
+
+# ── parse_script_output ────────────────────────────────────────────────────────
+
+import scriptwriter
+
+def test_parse_script_output_with_metadata():
+    raw = "Hello this is the script.\n\n---METADATA---\n{\"clip_topic\": \"Bitcoin\", \"clip_headline\": \"BTC drops\"}"
+    script, meta = scriptwriter.parse_script_output(raw)
+    assert script == "Hello this is the script."
+    assert meta["clip_topic"] == "Bitcoin"
+    assert meta["clip_headline"] == "BTC drops"
+
+
+def test_parse_script_output_without_metadata():
+    raw = "Hello this is the script."
+    script, meta = scriptwriter.parse_script_output(raw)
+    assert script == "Hello this is the script."
+    assert meta == {}
+
+
+def test_parse_script_output_malformed_json():
+    raw = "Script text.\n\n---METADATA---\n{not valid json"
+    script, meta = scriptwriter.parse_script_output(raw)
+    assert script == "Script text."
+    assert meta == {}
+
+
+# ── format_source_card ─────────────────────────────────────────────────────────
+
+def test_format_source_card_with_topics():
+    from datetime import datetime, timezone
+    buckets = {
+        "Bitcoin": [
+            {"title": "BTC drops 12%", "url": "https://bloomberg.com/1", "source": "Bloomberg",
+             "published": datetime(2026, 3, 22, 8, 0, tzinfo=timezone.utc)},
+        ],
+        "AI": [
+            {"title": "GPT-5 leaked", "url": "https://techcrunch.com/1", "source": "TechCrunch",
+             "published": datetime(2026, 3, 22, 7, 0, tzinfo=timezone.utc)},
+        ],
+    }
+    card = scriptwriter.format_source_card(buckets)
+    assert "Bitcoin" in card
+    assert "Bloomberg" in card
+    assert "BTC drops 12%" in card
+    assert "AI" in card
+
+
+def test_format_source_card_flat_list():
+    from datetime import datetime, timezone
+    stories = [
+        {"title": "Story one", "url": "https://bbc.com/1", "source": "BBC",
+         "published": datetime(2026, 3, 22, 9, 0, tzinfo=timezone.utc)},
+    ]
+    card = scriptwriter.format_source_card(None, flat_stories=stories)
+    assert "BBC" in card
+    assert "Story one" in card

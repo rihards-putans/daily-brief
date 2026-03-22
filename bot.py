@@ -22,12 +22,12 @@ from telegram.ext import (
     filters,
 )
 
-from aggregator import RSS_FEEDS, aggregate_stories, aggregate_stories_per_topic, allocate_duration
+from aggregator import RSS_FEEDS, aggregate_stories, aggregate_stories_per_topic, allocate_duration, age_label
 from database import create_user, get_user, update_user
 from player import PUBLIC_PLAYER_BASE_URL, start_player_server
 from scheduler import start_scheduler
-from scriptwriter import generate_script, generate_script_segmented
-from tts import generate_audio, get_voice_sample, AVAILABLE_VOICES, DEFAULT_VOICE
+from scriptwriter import generate_script, generate_script_segmented, format_source_card, generate_clip_script
+from tts import generate_audio, get_voice_sample, is_voice_sample_cached, AVAILABLE_VOICES, DEFAULT_VOICE
 
 LOGGER = logging.getLogger(__name__)
 BASE_DIR = Path("~/ClaudeWorkspace/audio-briefing").expanduser()
@@ -39,9 +39,7 @@ EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU, RECENCY, VOICE = range(8)
 
 WELCOME_PROMPT = (
-    "Hey! I'm your personal news briefer. Let's get you set up. First — what topics "
-    "matter to you? (e.g. tech, finance, world news, politics, crypto) — or just type "
-    "'all' for everything"
+    "What do you want briefed on? Type any topics — crypto, AI, geopolitics, football, whatever."
 )
 _SOURCES_MENU = (
     "General: BBC, Guardian, Al Jazeera, NPR, The Independent, Axios\n"
@@ -60,14 +58,8 @@ SOURCES_PROMPT = (
     "Type any combination of names, or 'all'.\n"
     "Tip: if you set topics above, those already pull from across the web — sources add extra depth."
 )
-DURATION_PROMPT = (
-    "How long should your daily brief be? Reply with a number in minutes "
-    "(5, 10, 15, 20, or 30)"
-)
-TIME_PROMPT = (
-    "What time should I send your daily brief? (e.g. 08:00) — use 24h format, "
-    "Riga timezone"
-)
+DURATION_PROMPT = "How long should your brief be?"
+TIME_PROMPT = "What time should it land? (e.g. 08:00)"
 EMAIL_PROMPT = (
     "Last one — your email address. This is so we can stay in touch even outside Telegram."
 )
@@ -139,7 +131,7 @@ def _settings_keyboard() -> ReplyKeyboardMarkup:
 
 def _voice_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
-        [["Charon", "Fenrir", "Kore"]],
+        [["Bella", "Onyx"], ["Emma", "George"]],
         one_time_keyboard=True,
         resize_keyboard=True,
     )
@@ -148,6 +140,22 @@ def _voice_keyboard() -> ReplyKeyboardMarkup:
 def _recency_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [["Last hour", "Last 6 hours"], ["Last 12 hours", "Last 24 hours"]],
+        one_time_keyboard=True,
+        resize_keyboard=True,
+    )
+
+
+def _duration_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [["5 min", "10 min"], ["15 min", "20 min"]],
+        one_time_keyboard=True,
+        resize_keyboard=True,
+    )
+
+
+def _voice_onboarding_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [["Bella", "Onyx"], ["Emma", "George"], ["Skip — use default"]],
         one_time_keyboard=True,
         resize_keyboard=True,
     )
@@ -228,18 +236,11 @@ def _settings_prompt_for_field(field: str, user: Dict[str, object]) -> str:
             current_duration = int(user.get("duration_minutes") or 10)
         except (TypeError, ValueError):
             current_duration = 10
-        return (
-            f"Current duration: {current_duration} minutes. "
-            "How long should your daily brief be? Reply with a number in minutes "
-            "(5, 10, 15, 20, or 30)"
-        )
+        return f"Current duration: {current_duration} min. How long should your brief be?"
 
     if field == "delivery_time":
         current_delivery_time = str(user.get("delivery_time") or "").strip() or "not set"
-        return (
-            f"Current delivery time: {current_delivery_time}. "
-            "What time should I send your daily brief? (e.g. 08:00) — use 24h format, Riga timezone"
-        )
+        return f"Current delivery time: {current_delivery_time}. What time should it land? (e.g. 08:00)"
 
     recency = _parse_recency_from_db(user.get("recency_hours"))
     recency_label = "1 hour" if recency == 1 else f"{recency} hours"
@@ -265,7 +266,7 @@ async def _finish_single_setting_update(
         return ConversationHandler.END
 
     await update.message.reply_text(
-        f"{field_label} updated.\n\nNow set to: {display_value}\n\nUse /settings to change anything else or /brief to get a brief now.",
+        f"Done — {field_label.lower()} set to {display_value}. /brief to get one now.",
         reply_markup=ReplyKeyboardRemove(),
     )
     return ConversationHandler.END
@@ -316,7 +317,8 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return ConversationHandler.END
 
     topics = str(user.get("topics") or "not set")
-    sources = ", ".join(_parse_sources_from_db(user.get("sources")))
+    source_list = _parse_sources_from_db(user.get("sources"))
+    sources_display = f"All ({len(source_list)})" if len(source_list) == len(ALL_SOURCES) else f"{len(source_list)} selected"
     duration = int(user.get("duration_minutes") or 10)
     delivery = str(user.get("delivery_time") or "not set")
     recency = _parse_recency_from_db(user.get("recency_hours"))
@@ -326,9 +328,9 @@ async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     summary = (
         "Your current settings:\n\n"
         f"Topics: {topics}\n"
-        f"Sources: {sources}\n"
+        f"Sources: {sources_display}\n"
         f"Duration: {duration} min\n"
-        f"Delivery time: {delivery} (Riga timezone)\n"
+        f"Delivery time: {delivery}\n"
         f"Freshness: last {recency_label}\n"
         f"Voice: {voice}\n\n"
         "What would you like to update?"
@@ -386,22 +388,37 @@ async def settings_menu_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data["settings_field"] = "voice_name"
         current_voice = str(user.get("voice_name") or DEFAULT_VOICE)
         await update.message.reply_text(
-            f"Current voice: {current_voice}.\n\nHere's how each option sounds — tap one to select it:",
+            f"Current voice: {current_voice}.\n\nListen to each option, then tap a button to choose:",
             reply_markup=ReplyKeyboardRemove(),
         )
+        missing = [v for v in AVAILABLE_VOICES if not is_voice_sample_cached(v)]
         for voice in AVAILABLE_VOICES:
-            sample_path = await asyncio.to_thread(get_voice_sample, voice)
-            with open(sample_path, "rb") as f:
-                await context.bot.send_voice(
-                    chat_id=update.effective_chat.id,
-                    voice=f,
-                    caption=voice,
-                )
-        await update.message.reply_text("Choose your voice:", reply_markup=_voice_keyboard())
+            if voice in missing:
+                continue
+            try:
+                sample_path = await asyncio.to_thread(get_voice_sample, voice)
+                with open(sample_path, "rb") as f:
+                    await context.bot.send_voice(
+                        chat_id=update.effective_chat.id,
+                        voice=f,
+                        caption=voice,
+                    )
+            except Exception as exc:
+                LOGGER.warning("Could not send voice sample for %s: %s", voice, exc)
+        if missing:
+            await update.message.reply_text(
+                f"Still loading: {', '.join(missing)}. Tap Voice again in a moment to hear them."
+            )
+        await update.message.reply_text("Which voice do you prefer?", reply_markup=_voice_keyboard())
         return VOICE
 
     context.user_data["settings_field"] = field
-    reply_markup = _recency_keyboard() if next_state == RECENCY else ReplyKeyboardRemove()
+    if next_state == RECENCY:
+        reply_markup = _recency_keyboard()
+    elif next_state == DURATION:
+        reply_markup = _duration_keyboard()
+    else:
+        reply_markup = ReplyKeyboardRemove()
     await update.message.reply_text(
         _settings_prompt_for_field(field, user),
         reply_markup=reply_markup,
@@ -444,8 +461,8 @@ async def topics_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     onboarding = context.user_data.setdefault("onboarding", {})
     onboarding["topics"] = topics_str
     await update.message.reply_text(confirmation)
-    await update.message.reply_text(SOURCES_PROMPT)
-    return SOURCES
+    await update.message.reply_text(DURATION_PROMPT, reply_markup=_duration_keyboard())
+    return DURATION
 
 
 async def sources_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -481,24 +498,26 @@ async def sources_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 async def duration_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     settings_field = context.user_data.get("settings_field")
     value = (update.message.text or "").strip()
+    # Accept "X min" button format or plain "10"
+    clean = re.sub(r"\s*min$", "", value, flags=re.IGNORECASE).strip()
     try:
-        duration = int(value)
+        duration = int(clean)
     except ValueError:
         duration = -1
 
     if duration not in VALID_DURATIONS:
-        await update.message.reply_text(
-            "Please reply with one of: 5, 10, 15, 20, 30."
-        )
         if settings_field == "duration_minutes":
             user = get_user(str(update.effective_user.id))
             if not user:
                 context.user_data.pop("settings_field", None)
                 await update.message.reply_text("Please run /start first so I can set up your briefing.")
                 return ConversationHandler.END
-            await update.message.reply_text(_settings_prompt_for_field("duration_minutes", user))
+            await update.message.reply_text(
+                _settings_prompt_for_field("duration_minutes", user),
+                reply_markup=_duration_keyboard(),
+            )
         else:
-            await update.message.reply_text(DURATION_PROMPT)
+            await update.message.reply_text(DURATION_PROMPT, reply_markup=_duration_keyboard())
         return DURATION
 
     if settings_field == "duration_minutes":
@@ -508,7 +527,7 @@ async def duration_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
 
     onboarding = context.user_data.setdefault("onboarding", {})
     onboarding["duration_minutes"] = duration
-    await update.message.reply_text(TIME_PROMPT)
+    await update.message.reply_text(TIME_PROMPT, reply_markup=ReplyKeyboardRemove())
     return DELIVERY_TIME
 
 
@@ -530,13 +549,32 @@ async def delivery_time_step(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if settings_field == "delivery_time":
         return await _finish_single_setting_update(
-            update, context, "delivery_time", delivery_time, f"{delivery_time} Riga time", "Delivery time"
+            update, context, "delivery_time", delivery_time, delivery_time, "Delivery time"
         )
 
     onboarding = context.user_data.setdefault("onboarding", {})
     onboarding["delivery_time"] = delivery_time
-    await update.message.reply_text(EMAIL_PROMPT)
-    return EMAIL
+    await update.message.reply_text("Last thing — pick your voice.")
+    missing = [v for v in AVAILABLE_VOICES if not is_voice_sample_cached(v)]
+    for voice_name in AVAILABLE_VOICES:
+        if voice_name in missing:
+            continue
+        try:
+            sample_path = await asyncio.to_thread(get_voice_sample, voice_name)
+            with open(sample_path, "rb") as f:
+                await context.bot.send_voice(
+                    chat_id=update.effective_chat.id,
+                    voice=f,
+                    caption=voice_name,
+                )
+        except Exception as exc:
+            LOGGER.warning("Could not send voice sample for %s: %s", voice_name, exc)
+    if missing:
+        await update.message.reply_text(
+            f"Samples still loading: {', '.join(missing)}. You can change voice later in /settings."
+        )
+    await update.message.reply_text("Which voice do you prefer?", reply_markup=_voice_onboarding_keyboard())
+    return VOICE
 
 
 async def recency_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -574,7 +612,46 @@ async def recency_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 
 async def voice_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    voice = (update.message.text or "").strip()
+    raw = (update.message.text or "").strip()
+    # "Skip — use default" maps to DEFAULT_VOICE
+    voice = DEFAULT_VOICE if raw.lower().startswith("skip") else raw
+
+    onboarding = context.user_data.get("onboarding")
+    if onboarding is not None:
+        if voice not in AVAILABLE_VOICES:
+            await update.message.reply_text(
+                "Please tap one of the buttons.",
+                reply_markup=_voice_onboarding_keyboard(),
+            )
+            return VOICE
+        onboarding["voice_name"] = voice
+        telegram_user = update.effective_user
+        user_id = str(telegram_user.id)
+        username = telegram_user.username
+        existing = get_user(user_id)
+        payload = {
+            "username": username,
+            "topics": onboarding.get("topics"),
+            "sources": None,
+            "duration_minutes": onboarding.get("duration_minutes"),
+            "delivery_time": onboarding.get("delivery_time"),
+            "voice_name": voice,
+        }
+        if existing:
+            update_user(user_id, **payload)
+        else:
+            create_user(user_id=user_id, **payload)
+        duration = onboarding["duration_minutes"]
+        delivery_time = onboarding["delivery_time"]
+        context.user_data.pop("onboarding", None)
+        await update.message.reply_text(
+            f"You're set. Your {duration}-min brief arrives at {delivery_time} every day.\n"
+            "Type /brief to get one now.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return ConversationHandler.END
+
+    # Settings path
     if voice not in AVAILABLE_VOICES:
         await update.message.reply_text(
             "Please tap one of the voice buttons.",
@@ -651,7 +728,13 @@ async def _run_brief(
     recency_hours = _parse_recency_from_db(user.get("recency_hours"))
     greeting = _compute_greeting(user.get("delivery_time"))
 
-    await update.message.reply_text("Generating your brief... this takes about 30 seconds ⏳")
+    topic_buckets = None  # set only in topics path
+    stories = None        # set only in no-topics path
+    metadata = {}
+    source_card_text = ""
+    clip_audio_path = None
+
+    status_msg = await update.message.reply_text("Scanning the news... 📡")
 
     try:
         if topics:
@@ -664,7 +747,8 @@ async def _run_brief(
             allocations = allocate_duration(topic_buckets, duration * 60)
             if not any(topic_buckets.values()):
                 raise RuntimeError("No stories found in any topic bucket.")
-            script = await asyncio.to_thread(
+            await status_msg.edit_text("Writing your script... ✍️")
+            script, metadata = await asyncio.to_thread(
                 generate_script_segmented,
                 topic_buckets, allocations, duration, greeting,
             )
@@ -678,22 +762,73 @@ async def _run_brief(
             )
             if not stories:
                 raise RuntimeError("No stories returned from aggregator.")
-            script = await asyncio.to_thread(
+            await status_msg.edit_text("Writing your script... ✍️")
+            script, metadata = await asyncio.to_thread(
                 generate_script,
                 stories, duration,
                 greeting=greeting, topics=topics, recency_hours=recency_hours,
             )
+        await status_msg.edit_text("Converting to audio... 🎙️")
         voice_name = str(user.get("voice_name") or DEFAULT_VOICE)
         audio_path = await asyncio.to_thread(generate_audio, script, user_id=user_id, voice_name=voice_name)
-    except Exception:
+
+        # Build source card
+        if topics and topic_buckets and any(topic_buckets.values()):
+            source_card_text = format_source_card(topic_buckets)
+        elif not topics and stories:
+            source_card_text = format_source_card(flat_stories=stories)
+        else:
+            source_card_text = ""
+
+        # Generate shareable clip if metadata has clip info
+        clip_topic = metadata.get("clip_topic")
+        clip_headline = metadata.get("clip_headline")
+        if clip_topic and clip_headline:
+            try:
+                if topics and clip_topic in topic_buckets and topic_buckets[clip_topic]:
+                    clip_story = topic_buckets[clip_topic][0]
+                elif not topics and stories:
+                    clip_story = stories[0]
+                else:
+                    clip_story = None
+                if clip_story:
+                    clip_source = str(clip_story.get("source", "Unknown"))
+                    clip_story_text = str(clip_story.get("description", clip_story.get("summary", "")))[:400]
+                    clip_published = clip_story.get("published")
+                    clip_age = age_label(clip_published) if clip_published else "recently"
+                    clip_script = await asyncio.to_thread(
+                        generate_clip_script,
+                        clip_topic, clip_headline, clip_story_text, clip_source, clip_age,
+                    )
+                    clip_audio_path = await asyncio.to_thread(
+                        generate_audio, clip_script, user_id=user_id + "_clip", voice_name=voice_name
+                    )
+            except Exception:
+                LOGGER.warning("Clip generation failed for user %s — skipping.", user_id)
+                clip_audio_path = None
+    except Exception as exc:
         LOGGER.exception("Brief generation failed for user %s", user_id)
-        await update.message.reply_text(
-            "Something went wrong generating your brief. Try again in a moment."
-        )
+        msg = str(exc)
+        if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) and "PerDay" in msg:
+            await status_msg.edit_text(
+                "Audio generation is unavailable right now — the daily API quota has been reached. "
+                "Try again after midnight UTC."
+            )
+        elif "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+            await status_msg.edit_text(
+                "Audio generation is temporarily busy. Try again in a minute."
+            )
+        else:
+            await status_msg.edit_text("Something went wrong generating your brief. Try again in a moment.")
         return
 
     now_local = datetime.now(RIGA_TZ)
     caption = f"Your brief for {_format_weekday_date(now_local)} — {duration} min"
+
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
     try:
         with open(audio_path, "rb") as audio_file:
@@ -706,10 +841,24 @@ async def _run_brief(
             chat_id=update.effective_chat.id,
             text=f"🎧 Listen with full controls: {_player_url(user_id)}",
         )
+        if source_card_text:
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=source_card_text,
+                parse_mode="Markdown",
+                disable_web_page_preview=True,
+            )
+        if clip_audio_path:
+            with open(clip_audio_path, "rb") as clip_file:
+                await context.bot.send_voice(
+                    chat_id=update.effective_chat.id,
+                    voice=clip_file,
+                    caption="🎙 Your clip from today's brief — forward this to anyone:",
+                )
     except Exception:
         LOGGER.exception("Failed sending audio for user %s", user_id)
         await update.message.reply_text(
-            "Something went wrong generating your brief. Try again in a moment."
+            "Something went wrong sending your brief. Try again in a moment."
         )
         return
 
@@ -733,9 +882,9 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     count_today = _daily_count_for_today(user, today)
     delivery_time = user.get("delivery_time") or "your scheduled time"
 
-    if count_today >= 5:
+    if count_today >= 20:
         await update.message.reply_text(
-            "You've already used your 5 on-demand briefs today. "
+            "You've already used your 20 on-demand briefs today. "
             f"Your next one arrives tomorrow at {delivery_time}."
         )
         return
@@ -764,8 +913,20 @@ async def unknown_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+async def _prewarm_voice_samples() -> None:
+    for i, voice in enumerate(AVAILABLE_VOICES):
+        if i > 0:
+            await asyncio.sleep(25)
+        try:
+            await asyncio.to_thread(get_voice_sample, voice)
+            LOGGER.info("Pre-warmed voice sample: %s", voice)
+        except Exception:
+            LOGGER.warning("Failed to pre-warm voice sample for %s", voice, exc_info=True)
+
+
 async def post_init(application: Application) -> None:
     start_scheduler(application)
+    asyncio.create_task(_prewarm_voice_samples())
 
 
 def main() -> None:
@@ -798,7 +959,6 @@ def main() -> None:
             DELIVERY_TIME: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, delivery_time_step)
             ],
-            EMAIL: [MessageHandler(filters.TEXT & ~filters.COMMAND, email_step)],
             RECENCY: [MessageHandler(filters.TEXT & ~filters.COMMAND, recency_step)],
             VOICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, voice_step)],
         },
