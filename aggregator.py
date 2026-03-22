@@ -730,10 +730,17 @@ def fetch_latest_for_breaking(topic: str, recency_minutes: int = 35) -> list:
     """
     url = _GOOGLE_NEWS_RSS.format(query=quote_plus(topic))
     try:
-        feed = feedparser.parse(url, request_headers=_DEFAULT_HEADERS)
+        resp = requests.get(url, headers=_DEFAULT_HEADERS, timeout=8)
+        resp.raise_for_status()
+        feed = feedparser.parse(resp.content)
     except Exception:
-        LOGGER.warning("fetch_latest_for_breaking: feedparser failed for topic=%s", topic)
+        LOGGER.warning("fetch_latest_for_breaking: fetch failed for topic=%s", topic)
         return []
+    if getattr(feed, "bozo", False):
+        LOGGER.warning(
+            "fetch_latest_for_breaking: bozo feed for topic=%s: %s",
+            topic, getattr(feed, "bozo_exception", "unknown")
+        )
 
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=recency_minutes)
     results = []

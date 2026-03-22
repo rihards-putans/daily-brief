@@ -107,26 +107,31 @@ def test_age_label_yesterday():
 
 def test_fetch_latest_for_breaking_returns_correct_schema(monkeypatch):
     import feedparser
-    # Minimal mock feedparser entry
-    fake_entry = {
-        "title": "Test story",
-        "link": "https://example.com/test",
-        "summary": "A test summary",
-        "published": "Mon, 01 Jan 2026 10:00:00 +0000",
-        "source": type("S", (), {"title": "TestSource"})(),
-    }
-    fake_feed = type("F", (), {
+    import time as _time
+    from feedparser.util import FeedParserDict
+
+    # Use a published_parsed tuple close to "now" so it passes the recency filter
+    # struct_time: (year, month, day, hour, min, sec, weekday, yearday, dst)
+    # Use a date that will be within recency_minutes=99999 (any date in 2026 works)
+    fake_entry = FeedParserDict({
+        "title": "BTC drops 15% in one hour",
+        "link": "https://bloomberg.com/test",
+        "summary": "Bitcoin fell sharply.",
+        "published_parsed": _time.struct_time((2026, 3, 22, 10, 0, 0, 6, 81, 0)),
+        "source": FeedParserDict({"title": "Bloomberg"}),
+    })
+    fake_feed = FeedParserDict({
         "entries": [fake_entry],
         "bozo": False,
-    })()
+    })
     monkeypatch.setattr(feedparser, "parse", lambda *a, **kw: fake_feed)
 
     results = aggregator.fetch_latest_for_breaking("Bitcoin", recency_minutes=99999)
-    if results:  # may be empty if published is in future, but schema check
-        r = results[0]
-        assert "title" in r
-        assert "url" in r
-        assert "source" in r
-        assert "published" in r
-        assert "summary" in r
-        assert isinstance(r["published"], datetime)
+    assert len(results) == 1, f"Expected 1 result, got {len(results)}"
+    r = results[0]
+    assert "title" in r
+    assert "url" in r
+    assert "source" in r
+    assert "published" in r
+    assert "summary" in r
+    assert isinstance(r["published"], datetime)
