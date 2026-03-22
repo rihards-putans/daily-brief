@@ -792,10 +792,11 @@ async def _run_brief(
                 else:
                     clip_story = None
                 if clip_story:
+                    from scriptwriter import _story_published_dt
                     clip_source = str(clip_story.get("source", "Unknown"))
                     clip_story_text = str(clip_story.get("description", clip_story.get("summary", "")))[:400]
-                    clip_published = clip_story.get("published")
-                    clip_age = age_label(clip_published) if clip_published else "recently"
+                    clip_pub_dt = _story_published_dt(clip_story)
+                    clip_age = age_label(clip_pub_dt) if clip_pub_dt else "recently"
                     clip_script = await asyncio.to_thread(
                         generate_clip_script,
                         clip_topic, clip_headline, clip_story_text, clip_source, clip_age,
