@@ -29,3 +29,9 @@ def test_landing_page_no_qr_img_when_file_missing(tmp_path, monkeypatch):
     client = player.app.test_client()
     resp = client.get('/')
     assert b'static/qr.png' not in resp.data
+
+
+def test_all_imports_ok():
+    """Smoke test: all modules import without error."""
+    import bot, aggregator, scriptwriter, scheduler, database, tts, player
+    assert True

@@ -37,6 +37,7 @@ VALID_DURATIONS = {5, 10, 15, 20, 30}
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 TOPICS, SOURCES, DURATION, DELIVERY_TIME, EMAIL, SETTINGS_MENU, RECENCY, VOICE, BREAKING_ALERTS = range(9)
+ONBOARDING_TOPICS = 9  # must not collide with any value in range(9) — i.e. 0–8
 
 WELCOME_PROMPT = (
     "What do you want briefed on? Type any topics — crypto, AI, geopolitics, football, whatever."
@@ -302,10 +303,55 @@ def _player_url(user_id: str) -> str:
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    context.user_data.pop("settings_field", None)
-    context.user_data["onboarding"] = {}
-    await update.message.reply_text(WELCOME_PROMPT)
-    return TOPICS
+    context.user_data.clear()
+    await update.message.reply_text(
+        "Welcome to The Daily Brief.\n\nWhat topics do you want covered? (e.g. Bitcoin, AI, Football)",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+    return ONBOARDING_TOPICS
+
+
+async def onboarding_topics_step(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    user_id = str(update.effective_user.id)
+    username = update.effective_user.username
+    topics = update.message.text.strip()
+    chat_id = update.effective_chat.id
+
+    existing = get_user(user_id)
+    if existing:
+        update_user(
+            user_id,
+            username=username,
+            topics=topics,
+            duration_minutes=5,
+            delivery_time="08:00",
+            voice_name="Bella",
+            recency_hours=24,
+            sources="all",
+        )
+    else:
+        create_user(
+            user_id=user_id,
+            username=username,
+            topics=topics,
+            sources="all",
+            duration_minutes=5,
+            delivery_time="08:00",
+            recency_hours=24,
+            voice_name="Bella",
+        )
+
+    await update.message.reply_text(
+        f"You're all set.\n\nTopics: {topics} | Delivery: 8:00am | Duration: 5 min | Voice: Bella\n\n"
+        "Your first full brief arrives tomorrow morning — generating a 1-minute taste for you now...",
+        reply_markup=ReplyKeyboardRemove(),
+    )
+
+    # context is the handler's CallbackContext — context.bot is available inside the coroutine
+    context.application.create_task(
+        _run_brief_background(chat_id=chat_id, user_id=user_id, context=context)
+    )
+    return ConversationHandler.END
 
 
 async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -869,7 +915,7 @@ async def _run_brief(
                 await context.bot.send_voice(
                     chat_id=update.effective_chat.id,
                     voice=clip_file,
-                    caption="🎙 Your clip from today's brief — forward this to anyone:",
+                    caption="🎙 Your clip from today's brief — forward this to anyone.\n\nGet your own daily brief: t.me/MyBriefingByRPBot",
                 )
         # Write used story IDs to seen_story_ids (prevents re-triggering breaking alerts)
         try:
@@ -958,6 +1004,80 @@ async def brief_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _run_brief(update, context, user, duration, count_today=count_today)
 
 
+async def _run_brief_background(chat_id: int, user_id: str, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Background brief for new users after express onboarding. Always 1 minute, no daily count."""
+    try:
+        user = get_user(user_id)
+        if not user:
+            return
+
+        selected_sources = _parse_sources_from_db(user.get("sources"))
+        topics = _parse_topics_from_db(user.get("topics"))
+        recency_hours = _parse_recency_from_db(user.get("recency_hours"))
+        greeting = _compute_greeting(user.get("delivery_time"))
+        voice_name = str(user.get("voice_name") or DEFAULT_VOICE)
+        duration = 1
+
+        status_msg = await context.bot.send_message(chat_id=chat_id, text="Scanning the news... 📡")
+
+        if topics:
+            topic_buckets = await asyncio.to_thread(
+                aggregate_stories_per_topic,
+                topics=topics,
+                sources=selected_sources,
+                recency_hours=recency_hours,
+            )
+            allocations = allocate_duration(topic_buckets, duration * 60)
+            if not any(topic_buckets.values()):
+                raise RuntimeError("No stories found.")
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=status_msg.message_id, text="Writing your script... ✍️"
+            )
+            script, _ = await asyncio.to_thread(
+                generate_script_segmented,
+                topic_buckets, allocations, duration, greeting,
+            )
+        else:
+            stories = await asyncio.to_thread(
+                aggregate_stories,
+                stories_per_source=5,
+                sources=selected_sources,
+                topics=topics,
+                recency_hours=recency_hours,
+            )
+            if not stories:
+                raise RuntimeError("No stories found.")
+            await context.bot.edit_message_text(
+                chat_id=chat_id, message_id=status_msg.message_id, text="Writing your script... ✍️"
+            )
+            script, _ = await asyncio.to_thread(
+                generate_script,
+                stories, duration,
+                greeting=greeting, topics=topics, recency_hours=recency_hours,
+            )
+
+        await context.bot.edit_message_text(
+            chat_id=chat_id, message_id=status_msg.message_id, text="Converting to audio... 🎙️"
+        )
+        # generate_audio returns a file path string
+        audio_path = await asyncio.to_thread(
+            generate_audio, script, user_id=user_id, voice_name=voice_name
+        )
+
+        with open(audio_path, 'rb') as audio_file:
+            await context.bot.send_voice(chat_id=chat_id, voice=audio_file)
+
+    except Exception as e:
+        LOGGER.error("Background brief failed for %s: %s", chat_id, e, exc_info=True)
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="Couldn't generate your test brief right now — but you're all set for 8:00am tomorrow."
+            )
+        except Exception:
+            pass
+
+
 async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """1-minute brief for testing — same pipeline, no daily count, no limit."""
     user_id = str(update.effective_user.id)
@@ -1015,6 +1135,7 @@ def main() -> None:
             CommandHandler("settings", settings_command),
         ],
         states={
+            ONBOARDING_TOPICS: [MessageHandler(filters.TEXT & ~filters.COMMAND, onboarding_topics_step)],
             SETTINGS_MENU: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, settings_menu_step),
             ],
