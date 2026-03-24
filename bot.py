@@ -163,11 +163,8 @@ def _voice_onboarding_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
-def _compute_greeting(delivery_time_str: Optional[str]) -> str:
-    try:
-        hour = int((delivery_time_str or "").split(":")[0])
-    except (ValueError, IndexError, AttributeError):
-        hour = datetime.now(RIGA_TZ).hour
+def _compute_greeting(_delivery_time_str: Optional[str] = None) -> str:
+    hour = datetime.now(RIGA_TZ).hour
     if 5 <= hour < 12:
         return "Good morning"
     elif 12 <= hour < 18:
