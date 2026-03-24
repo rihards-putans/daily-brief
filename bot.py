@@ -1066,6 +1066,10 @@ async def _run_brief_background(chat_id: int, user_id: str, context: ContextType
 
         with open(audio_path, 'rb') as audio_file:
             await context.bot.send_voice(chat_id=chat_id, voice=audio_file)
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"🎧 Listen with full controls: {_player_url(user_id)}",
+        )
 
     except Exception as e:
         LOGGER.error("Background brief failed for %s: %s", chat_id, e, exc_info=True)
