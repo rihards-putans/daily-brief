@@ -532,7 +532,7 @@ def _next_brief_in(delivery_time: Optional[str]) -> Optional[str]:
 def landing():
     qr_img = '<img src="/static/qr.png" alt="Scan to open in Telegram" style="width:140px;display:block;margin:24px auto 0;">' if os.path.exists(qr_path) else ''
     # Use string replacement — LANDING_TEMPLATE contains CSS braces which break render_template_string
-    html = LANDING_TEMPLATE.replace('</body>', f'{qr_img}</body>')
+    html = LANDING_TEMPLATE.replace('https://t.me/MyBriefingByRPBot', BOT_URL).replace('</body>', f'{qr_img}</body>')
     return html
 
 
