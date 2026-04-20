@@ -59,7 +59,7 @@ def format_source_card(
             if not stories:
                 continue
             lines.append(f"📋 {topic}")
-            for s in stories:
+            for s in stories[:5]:
                 pub_dt = _story_published_dt(s)
                 age = age_label(pub_dt) if pub_dt else "recently"
                 source = s.get("source", "Unknown")
@@ -71,7 +71,7 @@ def format_source_card(
                 lines.append(f"• {source} · {title} · {age}{link_text}")
             lines.append("")
     elif flat_stories:
-        for s in flat_stories:
+        for s in flat_stories[:10]:
             pub_dt = _story_published_dt(s)
             age = age_label(pub_dt) if pub_dt else "recently"
             source = s.get("source", "Unknown")

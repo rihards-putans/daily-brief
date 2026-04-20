@@ -1,6 +1,23 @@
-.env
-.venv/
+# Python
 __pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Environment / secrets
+.env
+.env.*
+
+# Runtime artifacts
 output/
 users.db
-*.pyc
+*.db-journal
+*.log
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
